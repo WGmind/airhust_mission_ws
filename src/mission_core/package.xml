@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>mission_core</name>
+  <version>0.1.0</version>
+  <description>第五关总状态机：起飞/避障/穿门/视觉/降落</description>
+  <maintainer email="airhust@example.com">AirHust Team</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+  <depend>roscpp</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>mavros_msgs</depend>
+  <depend>mission_msgs</depend>
+</package>

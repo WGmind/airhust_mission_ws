@@ -1,0 +1,5 @@
+<launch>
+  <!-- 第五关总任务：参数 + 状态机 -->
+  <rosparam command="load" file="$(find mission_core)/config/field.yaml" />
+  <node pkg="mission_core" type="mission_node" name="mission_node" output="screen" />
+</launch>

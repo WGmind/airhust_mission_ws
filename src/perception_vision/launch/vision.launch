@@ -1,0 +1,3 @@
+<launch>
+  <node pkg="perception_vision" type="qr_node.py" name="qr_node" output="screen" />
+</launch>

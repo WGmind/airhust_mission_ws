@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>perception_pcl</name>
+  <version>0.1.0</version>
+  <description>点云处理：障碍栅格、门与环检测</description>
+  <maintainer email="airhust@example.com">AirHust Team</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+  <depend>roscpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>pcl_ros</depend>
+  <depend>pcl_conversions</depend>
+  <depend>mission_msgs</depend>
+</package>

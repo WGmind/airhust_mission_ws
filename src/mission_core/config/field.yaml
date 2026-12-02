@@ -1,0 +1,44 @@
+# ===== 第五关场地参数（来源：第五关任务书）=====
+# 单位：m；坐标系：世界系 ENU，y 为负方向那一侧
+
+takeoff:
+  x: 0.5
+  y: -4.0
+  altitude: 1.2          # 起飞悬停高度
+
+avoid:
+  x_min: 1.0
+  x_max: 7.0
+  y_min: -6.0
+  y_max: 0.0
+  pillar_radius: 0.1
+  pillar_height: 1.5
+
+gate:
+  x_min: 8.0
+  x_max: 12.0
+  y_min: -3.0
+  y_max: 0.0
+  fixed_door_x: 12.0
+
+ring:
+  x_min: 8.0
+  x_max: 12.0
+  y_min: -6.0
+  y_max: -3.0
+  center_z: 1.2
+  inner_w: 1.0
+  inner_h: 0.75
+
+bypass:
+  x_min: 1.0
+  x_max: 12.0
+  y_min: -8.0
+  y_max: -6.0
+
+vision:
+  qr_x: 13.5
+  qr_y: -4.0
+  image_x: 15.5
+  image_y: [-2.0, -4.0, -6.0]
+  image_size: 0.6

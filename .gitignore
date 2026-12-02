@@ -1,0 +1,11 @@
+**/build/
+**/devel/
+**/install/
+**/logs/
+**/__pycache__/
+*.pyc
+*.bag
+.vscode/
+.idea/
+models/*.pt
+models/*.onnx
