@@ -12,4 +12,5 @@
   <depend>sensor_msgs</depend>
   <depend>cv_bridge</depend>
   <depend>mission_msgs</depend>
+  <depend>geometry_msgs</depend>
 </package>

@@ -9,6 +9,8 @@ catkin_package()
 
 include_directories(${catkin_INCLUDE_DIRS})
 
-catkin_install_python(PROGRAMS scripts/qr_node.py
-  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
-)
+catkin_install_python(PROGRAMS scripts/vision_node.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+
+install(DIRECTORY models
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
