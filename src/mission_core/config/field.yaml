@@ -1,12 +1,21 @@
-# ===== 第五关场地参数（来源：第五关任务书）=====
-# 单位：m；坐标系：世界系 ENU，y 为负方向那一侧
+# ===== 第五关场地参数（统一用【任务书坐标】）=====
+# 坐标约定见 docs/接口约定.md：
+#   任务书坐标：场地左上角为原点，x 0~17，y 0~-8，起飞点 (0.5,-4)
+#   Gazebo world = 任务书 + (world_offset_x, 0)
+#   odom（飞控）= 任务书 - (task_origin_x, task_origin_y)
+# 单位：m
+
+coord:
+  task_origin_x: 0.5       # 起飞点在任务书坐标里的 x
+  task_origin_y: -4.0      # 起飞点在任务书坐标里的 y
+  world_offset_x: -10.0    # Gazebo world_x = task_x + 该值
 
 takeoff:
-  x: 0.5
+  x: 0.5                   # 任务书坐标
   y: -4.0
-  altitude: 1.2          # 起飞悬停高度
+  altitude: 1.2            # 悬停高度
 
-avoid:
+avoid:                     # 避障区 x 1~7
   x_min: 1.0
   x_max: 7.0
   y_min: -6.0
@@ -14,14 +23,18 @@ avoid:
   pillar_radius: 0.1
   pillar_height: 1.5
 
-gate:
+gate:                      # 穿门区 x 8~12，y 0~-3；固定门在 x=12
   x_min: 8.0
   x_max: 12.0
   y_min: -3.0
   y_max: 0.0
   fixed_door_x: 12.0
+  lanes:                   # 三种门型对应的 y 区间
+    left:  [-1.0, 0.0]
+    mid:   [-2.0, -1.0]
+    right: [-3.0, -2.0]
 
-ring:
+ring:                      # 穿环区 x 8~12，y -3~-6
   x_min: 8.0
   x_max: 12.0
   y_min: -6.0
@@ -30,15 +43,24 @@ ring:
   inner_w: 1.0
   inner_h: 0.75
 
-bypass:
+bypass:                    # 跳关通道 x 1~12，y -6~-8
   x_min: 1.0
   x_max: 12.0
   y_min: -8.0
   y_max: -6.0
 
-vision:
+vision:                    # 视觉区 x 13~17
   qr_x: 13.5
   qr_y: -4.0
   image_x: 15.5
   image_y: [-2.0, -4.0, -6.0]
   image_size: 0.6
+
+phases:                    # 状态机阶段编号（与 mission_msgs/Phase 对应）
+  idle: 0
+  takeoff: 1
+  avoid: 2
+  gate: 3
+  vision: 4
+  land: 5
+  done: 6
