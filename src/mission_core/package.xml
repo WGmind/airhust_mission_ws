@@ -15,4 +15,6 @@
   <depend>mavros_msgs</depend>
   <depend>mission_msgs</depend>
   <depend>gazebo_msgs</depend>
+  <depend>pcl_conversions</depend>
+  <depend>pcl_ros</depend>
 </package>

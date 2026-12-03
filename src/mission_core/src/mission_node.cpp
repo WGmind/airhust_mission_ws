@@ -50,6 +50,10 @@ class MissionNode {
     nh_.param("avoidance/lookahead", ctrl_.lookahead, ctrl_.lookahead);
     nh_.param("avoidance/goal_tol", ctrl_.goal_tol, ctrl_.goal_tol);
     nh_.param("avoidance/extra_inflation", extra_inflation_, 0.10);
+    nh_.param("avoidance/grid_inflation", grid_inflation_, 0.25);
+    nh_.param("avoidance/grid_res", half_cell_, 0.1);
+    grid_inflation_ = std::max(0.0, grid_inflation_);
+    half_cell_ *= 0.5;
     nh_.param("avoidance/clear_gain", clear_gain_, 0.15);
     nh_.param("avoidance/apf/R_out", ctrl_.R_out, ctrl_.R_out);
     nh_.param("avoidance/apf/R_in", ctrl_.R_in, ctrl_.R_in);
@@ -208,20 +212,25 @@ class MissionNode {
       return;
     }
 
-    const double dmin = std::max(0.0, static_cast<double>(grid_.distAt(tx, ty)) - active_clear_);
-    if (dmin < min_clear_) min_clear_ = dmin;
+    // 三个口径分开记：
+    //   d_raw      : 到最近占用格（栅格已按 grid_inflation_ 膨胀）的距离
+    //   d_boundary : 到"安全边界"的距离（扣掉半格量化误差）
+    //   d_surface  : 到障碍物表面的距离（边界 + 膨胀量）
+    const double d_raw = static_cast<double>(grid_.distAt(tx, ty));
+    const double dmin = std::max(0.0, d_raw - active_clear_);          // 到当前 clear 的边界
+    const double d_boundary = std::max(0.0, d_raw - half_cell_);
+    min_boundary_ = std::min(min_boundary_, d_boundary);
+    min_surface_  = std::min(min_surface_,  d_boundary + grid_inflation_);
 
-    // 贴得太近或偏离路径太远：连续 3 个周期都满足才重规划，避免单帧噪声让路径换边
-    if ((now - last_plan_).toSec() > 0.8) {
-      const double dev = distToPath(pos);
-      const bool bad = (dmin > 0.05 && dmin < 0.10) || dev > 0.6;
-      replan_cnt_ = bad ? replan_cnt_ + 1 : 0;
-      if (replan_cnt_ >= 3) {
-        replan_cnt_ = 0;
-        last_plan_ = now;
-        ROS_WARN("重规划：dmin=%.2f dev=%.2f", dmin, dev);
-        planPath(tx, ty);
-      }
+    // 每个控制周期都评估"坏"，只在动作上加 0.4 s 闸门 + 连续 3 次迟滞
+    const double dev = distToPath(pos);
+    const bool bad = (dmin < 0.10) || (dev > 0.6);
+    replan_cnt_ = bad ? replan_cnt_ + 1 : 0;
+    if (replan_cnt_ >= 3 && (now - last_plan_).toSec() > 0.4) {
+      replan_cnt_ = 0;
+      last_plan_ = now;
+      ROS_WARN("重规划：dmin=%.2f dev=%.2f", dmin, dev);
+      planPath(tx, ty);
     }
 
     double vx = 0.0, vy = 0.0;
@@ -237,8 +246,8 @@ class MissionNode {
       hold_x_ = goal_task_.x - cp_.task_origin_x;
       hold_y_ = goal_task_.y - cp_.task_origin_y;
       hold_latched_ = true;
-      ROS_INFO("穿越完成：task x=%.2f，用时 %.1f s，最小净距 %.2f m",
-               tx, (now - takeoff_done_).toSec(), min_clear_);
+      ROS_INFO("穿越完成：task x=%.2f，用时 %.1f s | 到安全边界最小 %.2f m，到障碍表面最小 %.2f m",
+               tx, (now - takeoff_done_).toSec(), min_boundary_, min_surface_);
     }
   }
 
@@ -262,7 +271,8 @@ class MissionNode {
   void planPath(double tx, double ty) {
     const mission::Pt start{tx, ty};
     // 三级兜底：正常安全距离 -> 一半 -> 只信感知栅格本身
-    const double tries[3] = {extra_inflation_, extra_inflation_ * 0.5, 0.0};
+    const double floor_clear = std::min(0.05, extra_inflation_);
+    const double tries[3] = {extra_inflation_, extra_inflation_ * 0.5, floor_clear};
     for (int k = 0; k < 3; ++k) {
       const double clear = tries[k];
       const std::vector<mission::Pt> raw =
@@ -276,6 +286,8 @@ class MissionNode {
         continue;
       }
 
+      if (k > 0)
+        ROS_WARN("A* 降级：clear=%.2f（第 %d 级）", clear, k + 1);
       path_ = mission::smoothPath(grid_, raw, clear);
       follower_.setPath(path_);
       active_clear_ = clear;
@@ -390,7 +402,11 @@ class MissionNode {
   bool hold_latched_ = false;
 
   uint8_t phase_ = PHASE_IDLE;
-  double min_clear_ = 1e9;
+  double min_clear_ = 1e9;        // 旧口径，保留兼容
+  double min_boundary_ = 1e9;     // 到安全边界的最小距离 [m]
+  double min_surface_ = 1e9;      // 到障碍表面的最小距离 [m]
+  double grid_inflation_ = 0.25;  // 感知栅格里烘焙的膨胀量 [m]
+  double half_cell_ = 0.05;       // 栅格半格补偿 [m]，读参数后按 res/2 更新
   double last_vx_ = 0.0, last_vy_ = 0.0;
 
   ros::Time last_req_, last_arm_, last_phase_pub_, last_log_, last_plan_, stable_since_;

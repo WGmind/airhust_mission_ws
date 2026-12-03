@@ -18,10 +18,18 @@ ros::Publisher pub_debug_cloud;
 float cur_x = 0.0f, cur_y = 0.0f;
 bool has_pose = false;
 
+// 坐标约定（见 docs/接口约定.md）：
+//   /cloud_registered 是 Gazebo world 系 -> 任务书坐标要 +(-world_offset_x)
+//   odom 是 EKF 局部系 -> 任务书坐标要 + task_origin
+double g_world_offset_x = -10.0;   // world_x = task_x + offset
+double g_task_origin_x  = 0.5;
+double g_task_origin_y  = -4.0;
+
 // 订阅当前位置（话题名按你们仿真实际改）
 void odomCb(const nav_msgs::Odometry::ConstPtr& msg) {
-    cur_x = msg->pose.pose.position.x;
-    cur_y = msg->pose.pose.position.y;
+    // odom(EKF 局部) -> 任务书坐标
+    cur_x = static_cast<float>(msg->pose.pose.position.x + g_task_origin_x);
+    cur_y = static_cast<float>(msg->pose.pose.position.y + g_task_origin_y);
     has_pose = true;
 }
 
@@ -31,6 +39,12 @@ void cloudCb(const sensor_msgs::PointCloud2::ConstPtr& msg) {
         return;
     }
     pcl::fromROSMsg(*msg, *latest_cloud);
+
+    // world -> 任务书坐标：只平移 x（y 不变），一次处理全帧
+    {
+        const float dx = static_cast<float>(-g_world_offset_x);
+        for (auto& p : latest_cloud->points) p.x += dx;
+    }
 
     // ================= 避障 =================
     // 裁前方：以当前位置为中心
@@ -126,6 +140,12 @@ pub_ring_pose.publish(ring_msg);
 int main(int argc, char** argv) {
     ros::init(argc, argv, "perception_node");
     ros::NodeHandle nh;
+
+    nh.param("world_offset_x", g_world_offset_x, g_world_offset_x);
+    nh.param("task_origin_x", g_task_origin_x, g_task_origin_x);
+    nh.param("task_origin_y", g_task_origin_y, g_task_origin_y);
+    ROS_INFO("坐标约定：world_offset_x=%.2f task_origin=(%.2f, %.2f)",
+             g_world_offset_x, g_task_origin_x, g_task_origin_y);
 
     ros::Subscriber sub_cloud = nh.subscribe("/cloud_registered", 1, cloudCb);
     ros::Subscriber sub_odom  = nh.subscribe("/mavros/local_position/odom", 1, odomCb);

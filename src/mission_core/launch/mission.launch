@@ -2,33 +2,37 @@
   <!-- 是否同时启动仿真（实机测试时传 sim:=false） -->
   <arg name="sim" default="true"/>
   <arg name="randomize" default="true"/>
-  <!-- 开发期用 Gazebo 真值生成 /obstacle_grid；队友的点云栅格就绪后设为 false -->
-  <arg name="use_truth_grid" default="true"/>
 
   <!-- 场地参数（任务书坐标） -->
   <rosparam command="load" file="$(find mission_core)/config/field.yaml"/>
   <rosparam command="load" file="$(find mission_core)/config/avoidance.yaml"/>
 
-  <!-- 课程提供的仿真：PX4 + Gazebo + MAVROS + 随机布置 -->
+  <!-- 课程仿真：PX4 + Gazebo + MAVROS + 随机布置 -->
   <include if="$(arg sim)" file="$(find airhust_complete_mission)/launch/mission.launch">
     <arg name="randomize" value="$(arg randomize)"/>
   </include>
 
-  <!-- 雷达点云链路：/livox/lidar (CustomMsg) -> /cloud_registered (PointCloud2, world 系) -->
+  <!-- 雷达点云：/livox/lidar (CustomMsg) -> /cloud_registered (PointCloud2, world 系) -->
   <include if="$(arg sim)" file="$(find simulation)/launch/cloud_register_mapping.launch"/>
 
-  <!-- 开发期真值栅格：/gazebo/model_states -> /obstacle_grid -->
-  <node if="$(arg use_truth_grid)" pkg="mission_core" type="truth_grid_node"
-        name="truth_grid_node" output="screen">
+  <!-- 点云感知：门/环/障碍方位（输出任务书坐标） -->
+  <node pkg="perception" type="perception_node" name="perception_node" output="screen">
+    <param name="world_offset_x" value="-10.0"/>
+    <param name="task_origin_x" value="0.5"/>
+    <param name="task_origin_y" value="-4.0"/>
+  </node>
+
+  <!-- 栅格：/cloud_registered -> /obstacle_grid（格子已含机体安全半径 0.25） -->
+  <node pkg="mission_core" type="grid_from_cloud" name="grid_from_cloud" output="screen">
     <param name="world_offset_x" value="-10.0"/>
     <param name="resolution" value="0.1"/>
     <param name="x_min" value="0.0"/>
     <param name="x_max" value="17.0"/>
     <param name="y_min" value="-8.0"/>
     <param name="y_max" value="0.0"/>
+    <param name="z_min" value="0.3"/>
+    <param name="z_max" value="1.6"/>
     <param name="inflation" value="0.25"/>
-    <param name="pillar_radius" value="0.1"/>
-    <param name="rate" value="10.0"/>
   </node>
 
   <!-- 总状态机 -->
