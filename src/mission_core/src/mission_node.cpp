@@ -2,6 +2,7 @@
 // 坐标系约定见 include/coord.h 与 docs/接口约定.md
 #include <ros/ros.h>
 #include <mission_msgs/Phase.h>
+#include <clocale>
 #include "coord.h"
 
 static const uint8_t PHASE_IDLE    = 0;
@@ -14,6 +15,7 @@ static const uint8_t PHASE_DONE    = 6;
 
 int main(int argc, char** argv)
 {
+  setlocale(LC_ALL, "");
   ros::init(argc, argv, "mission_node");
   ros::NodeHandle nh("~");
 
