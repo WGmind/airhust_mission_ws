@@ -58,4 +58,13 @@
     <!-- 随机摆放柱子、门、方环、二维码和图片 -->
     <node if="$(arg randomize)" name="mission_spawner" pkg="airhust_complete_mission"
           type="spawn_random.py" output="screen"/>
+    <!-- 把 Gazebo 世界系接到 mavros 的 map 系：
+         雷达插件把 laser_livox 的父帧写成 iris::iris::livox_mid360::link，
+         这个父帧其实是 Gazebo 世界原点，不接上 TF 树就是断的。 -->
+    <node name="map_to_gazebo_world" pkg="airhust_complete_mission"
+          type="map_to_world.py" output="screen">
+        <param name="spawn_x" value="$(arg x)"/>
+        <param name="spawn_y" value="$(arg y)"/>
+        <param name="spawn_z" value="$(arg z)"/>
+    </node>
 </launch>
