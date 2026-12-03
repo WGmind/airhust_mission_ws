@@ -70,7 +70,7 @@ void cloudCb(const sensor_msgs::PointCloud2::ConstPtr& msg)
 
   nav_msgs::OccupancyGrid g;
   g.header.stamp = msg->header.stamp;
-  g.header.frame_id = "map";
+  g.header.frame_id = "task";
   g.info.resolution = P.res;
   g.info.width = W;
   g.info.height = H;

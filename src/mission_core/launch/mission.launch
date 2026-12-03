@@ -35,6 +35,10 @@
     <param name="inflation" value="0.25"/>
   </node>
 
+  <!-- 任务书坐标(task) 相对 world 的静态变换：task 原点在 world (-10, 0) -->
+  <node pkg="tf" type="static_transform_publisher" name="world_to_task"
+        args="-10 0 0 0 0 0 world task 100"/>
+
   <!-- 总状态机 -->
   <node pkg="mission_core" type="mission_node" name="mission_node" output="screen"/>
 </launch>

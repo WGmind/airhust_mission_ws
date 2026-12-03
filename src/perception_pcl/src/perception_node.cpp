@@ -81,7 +81,7 @@ void cloudCb(const sensor_msgs::PointCloud2::ConstPtr& msg) {
     // 合并版本（推荐下游用这个）
     mission_msgs::ObstacleInfo obs;
     obs.header.stamp = msg->header.stamp;
-    obs.header.frame_id = "map";
+    obs.header.frame_id = "task";
     obs.angle = angle;
     obs.dist = dist;
     obs.valid = std::isfinite(angle) && std::isfinite(dist);
@@ -110,7 +110,7 @@ void cloudCb(const sensor_msgs::PointCloud2::ConstPtr& msg) {
 
     mission_msgs::GateInfo gate;
     gate.header.stamp = msg->header.stamp;
-    gate.header.frame_id = "map";
+    gate.header.frame_id = "task";
     gate.center.x = static_cast<float>(g_gate_x);
     gate.center.y = cy;
     gate.center.z = 1.2f;
@@ -164,7 +164,7 @@ pub_ring_pose.publish(ring_msg);
 
     mission_msgs::RingInfo ring;
     ring.header.stamp = msg->header.stamp;
-    ring.header.frame_id = "map";
+    ring.header.frame_id = "task";
     ring.center.x = rcx; ring.center.y = rcy; ring.center.z = rcz;
     ring.normal.x = rnx; ring.normal.y = rny; ring.normal.z = rnz;
     ring.inner_w = static_cast<float>(g_ring_inner_w);
