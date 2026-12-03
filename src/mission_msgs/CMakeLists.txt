@@ -12,6 +12,9 @@ add_message_files(
   Phase.msg
   QrResult.msg
   TargetPose.msg
+  ObstacleInfo.msg
+  RingInfo.msg
+  GateInfo.msg
 )
 
 generate_messages(

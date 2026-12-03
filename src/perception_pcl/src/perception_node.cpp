@@ -8,12 +8,18 @@
 #include "perception/perception.h"
 #include <geometry_msgs/PoseStamped.h>
 #include <Eigen/Geometry>
+#include <mission_msgs/GateInfo.h>
+#include <mission_msgs/RingInfo.h>
+#include <mission_msgs/ObstacleInfo.h>
 // latest_cloud 在 perception.cpp 里定义，这里直接用（perception.h 里有 extern 声明）
 ros::Publisher pub_ring_pose;
 ros::Publisher pub_avoid_angle;
 ros::Publisher pub_avoid_dist;
 ros::Publisher pub_gate_center;
 ros::Publisher pub_debug_cloud;
+ros::Publisher pub_gate_info;
+ros::Publisher pub_ring_info;
+ros::Publisher pub_obstacle_info;
 
 float cur_x = 0.0f, cur_y = 0.0f;
 bool has_pose = false;
@@ -24,6 +30,10 @@ bool has_pose = false;
 double g_world_offset_x = -10.0;   // world_x = task_x + offset
 double g_task_origin_x  = 0.5;
 double g_task_origin_y  = -4.0;
+double g_gate_x = 12.0;      // 门所在墙面 x（任务书坐标）
+double g_gate_h = 2.0;       // 默认门高 [m]
+double g_ring_inner_w = 1.0; // 方环内径宽 [m]
+double g_ring_inner_h = 0.75;// 方环内径高 [m]
 
 // 订阅当前位置（话题名按你们仿真实际改）
 void odomCb(const nav_msgs::Odometry::ConstPtr& msg) {
@@ -68,6 +78,15 @@ void cloudCb(const sensor_msgs::PointCloud2::ConstPtr& msg) {
     pub_avoid_angle.publish(a_msg);
     pub_avoid_dist.publish(d_msg);
 
+    // 合并版本（推荐下游用这个）
+    mission_msgs::ObstacleInfo obs;
+    obs.header.stamp = msg->header.stamp;
+    obs.header.frame_id = "map";
+    obs.angle = angle;
+    obs.dist = dist;
+    obs.valid = std::isfinite(angle) && std::isfinite(dist);
+    pub_obstacle_info.publish(obs);
+
     // ================= 穿门 =================
     // 门在 x≈12，y ∈ [-3,0]，z ∈ [0.3,2]
     Cloud::Ptr gate_region = preprocess(latest_cloud,
@@ -88,6 +107,21 @@ void cloudCb(const sensor_msgs::PointCloud2::ConstPtr& msg) {
         gate_msg.z = std::nanf("");
     }
     pub_gate_center.publish(gate_msg);
+
+    mission_msgs::GateInfo gate;
+    gate.header.stamp = msg->header.stamp;
+    gate.header.frame_id = "map";
+    gate.center.x = static_cast<float>(g_gate_x);
+    gate.center.y = cy;
+    gate.center.z = 1.2f;
+    gate.normal.x = 1.0f;   // 门面朝 ±x，穿行方向 +x
+    gate.normal.y = 0.0f;
+    gate.normal.z = 0.0f;
+    gate.width = w;
+    gate.height = static_cast<float>(g_gate_h);
+    gate.valid = std::isfinite(cy) && w > 0.3f;
+    if (!gate.valid) { gate.center.x = gate.center.y = gate.center.z = std::nanf(""); }
+    pub_gate_info.publish(gate);
     // ================= 穿环 =================
     // 环区：x ∈ [9, 11.5]，y ∈ [-5.3, -3.7]，z ∈ [0.3, 2]
     Cloud::Ptr ring_region = preprocess(latest_cloud,
@@ -127,6 +161,16 @@ if (ring_found) {
     ring_msg.pose.orientation.w = 1.0;
 }
 pub_ring_pose.publish(ring_msg);
+
+    mission_msgs::RingInfo ring;
+    ring.header.stamp = msg->header.stamp;
+    ring.header.frame_id = "map";
+    ring.center.x = rcx; ring.center.y = rcy; ring.center.z = rcz;
+    ring.normal.x = rnx; ring.normal.y = rny; ring.normal.z = rnz;
+    ring.inner_w = static_cast<float>(g_ring_inner_w);
+    ring.inner_h = static_cast<float>(g_ring_inner_h);
+    ring.valid = ring_found;
+    pub_ring_info.publish(ring);
     // ================= 调试点云 =================
     sensor_msgs::PointCloud2 debug_msg;
     pcl::toROSMsg(*front, debug_msg);
@@ -155,6 +199,13 @@ int main(int argc, char** argv) {
     pub_gate_center = nh.advertise<geometry_msgs::Point>("/perception/gate_center", 1);
     pub_ring_pose   = nh.advertise<geometry_msgs::PoseStamped>("/perception/ring_pose", 1);
     pub_debug_cloud = nh.advertise<sensor_msgs::PointCloud2>("/perception/debug_cloud", 1);
+    pub_gate_info    = nh.advertise<mission_msgs::GateInfo>("/perception/gate", 1);
+    pub_ring_info    = nh.advertise<mission_msgs::RingInfo>("/perception/ring", 1);
+    pub_obstacle_info= nh.advertise<mission_msgs::ObstacleInfo>("/perception/obstacle", 1);
+    nh.param("gate_x", g_gate_x, g_gate_x);
+    nh.param("gate_height", g_gate_h, g_gate_h);
+    nh.param("ring_inner_w", g_ring_inner_w, g_ring_inner_w);
+    nh.param("ring_inner_h", g_ring_inner_h, g_ring_inner_h);
 
     ROS_INFO("perception_node started");
     ros::spin();

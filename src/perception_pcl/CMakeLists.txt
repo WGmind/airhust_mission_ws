@@ -3,6 +3,7 @@ project(perception)
 
 # ============ 找依赖 ============
 find_package(catkin REQUIRED COMPONENTS
+  mission_msgs
   roscpp
   std_msgs
   sensor_msgs
