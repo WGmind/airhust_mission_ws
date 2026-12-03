@@ -1,4 +1,0 @@
-<launch>
-    <node pkg="perception" type="perception_node"
-          name="perception_node" output="screen"/>
-</launch>

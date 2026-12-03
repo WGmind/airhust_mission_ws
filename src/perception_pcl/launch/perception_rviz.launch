@@ -1,7 +1,0 @@
-<launch>
-    <node pkg="perception" type="perception_node"
-          name="perception_node" output="screen"/>
-
-    <node pkg="rviz" type="rviz" name="rviz"
-          args="-d $(find perception)/launch/perception.rviz"/>
-</launch>
