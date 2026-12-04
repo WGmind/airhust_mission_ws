@@ -212,24 +212,27 @@ class MissionNode {
       return;
     }
 
-    // 三个口径分开记：
+    // 几个口径分开记：
     //   d_raw      : 到最近占用格（栅格已按 grid_inflation_ 膨胀）的距离
+    //   d_signed   : d_raw - active_clear_，<0 表示已进入规划时留的安全余量（判据用，不 clamp）
     //   d_boundary : 到"安全边界"的距离（扣掉半格量化误差）
     //   d_surface  : 到障碍物表面的距离（边界 + 膨胀量）
     const double d_raw = static_cast<double>(grid_.distAt(tx, ty));
-    const double dmin = std::max(0.0, d_raw - active_clear_);          // 到当前 clear 的边界
+    const double d_signed = d_raw - active_clear_;
     const double d_boundary = std::max(0.0, d_raw - half_cell_);
     min_boundary_ = std::min(min_boundary_, d_boundary);
     min_surface_  = std::min(min_surface_,  d_boundary + grid_inflation_);
 
     // 每个控制周期都评估"坏"，只在动作上加 0.4 s 闸门 + 连续 3 次迟滞
     const double dev = distToPath(pos);
-    const bool bad = (dmin < 0.10) || (dev > 0.6);
+    // 判据用有符号净距：d_signed=0 就是规划时留的余量边界，路径本身贴着它走，
+    // 因此留 5 cm 死区，避免跟踪噪声每周期都触发重规划；真正吃掉余量才重算。
+    const bool bad = (d_signed < -0.3 * active_clear_) || (dev > 0.8);
     replan_cnt_ = bad ? replan_cnt_ + 1 : 0;
     if (replan_cnt_ >= 3 && (now - last_plan_).toSec() > 0.4) {
       replan_cnt_ = 0;
       last_plan_ = now;
-      ROS_WARN("重规划：dmin=%.2f dev=%.2f", dmin, dev);
+      ROS_WARN("重规划：d_raw=%.2f d_signed=%.2f dev=%.2f", d_raw, d_signed, dev);
       planPath(tx, ty);
     }
 
@@ -297,8 +300,18 @@ class MissionNode {
       for (size_t i = 1; i < path_.size(); ++i) {
         len += std::hypot(path_[i].x - path_[i - 1].x, path_[i].y - path_[i - 1].y);
       }
-      ROS_INFO("A* 完成（clear=%.2f）：%zu 个原始点 -> %zu 个航点，路径长 %.2f m",
-               clear, raw.size(), path_.size(), len);
+      // 路径上的最小净距（到占用边界）：太小说明这条路径是"钻缝"的，运行时容易蹭柱
+      double min_d = 1e9;
+      for (size_t i = 1; i < path_.size(); ++i) {
+        for (int k = 0; k <= 10; ++k) {
+          const double t = k / 10.0;
+          const double px = path_[i - 1].x + t * (path_[i].x - path_[i - 1].x);
+          const double py = path_[i - 1].y + t * (path_[i].y - path_[i - 1].y);
+          min_d = std::min(min_d, static_cast<double>(grid_.distAt(px, py)));
+        }
+      }
+      ROS_INFO("A* 完成（clear=%.2f）：%zu 个原始点 -> %zu 个航点，路径长 %.2f m，路径最小净距 %.2f m",
+               clear, raw.size(), path_.size(), len, min_d);
       for (size_t i = 0; i < path_.size(); ++i) {
         ROS_INFO("  wp%zu: task(%.2f, %.2f)", i, path_[i].x, path_[i].y);
       }
@@ -360,9 +373,9 @@ class MissionNode {
     const double tx = odom_.pose.pose.position.x + cp_.task_origin_x;
     const double ty = odom_.pose.pose.position.y + cp_.task_origin_y;
     const double d = grid_.ready
-                         ? std::max(0.0, static_cast<double>(grid_.distAt(tx, ty)) - active_clear_)
+                         ? static_cast<double>(grid_.distAt(tx, ty)) - active_clear_
                          : -1.0;
-    ROS_INFO("[phase %u] task(%.2f, %.2f) z=%.2f dmin=%.2f v=(%.2f, %.2f)",
+    ROS_INFO("[phase %u] task(%.2f, %.2f) z=%.2f d_signed=%.2f v=(%.2f, %.2f)",
              phase_, tx, ty, odom_.pose.pose.position.z, d,
              last_vx_, last_vy_);
     (void)now;

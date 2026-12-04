@@ -10,10 +10,13 @@
   <!-- 课程仿真：PX4 + Gazebo + MAVROS + 随机布置 -->
   <include if="$(arg sim)" file="$(find airhust_complete_mission)/launch/mission.launch">
     <arg name="randomize" value="$(arg randomize)"/>
+    <arg name="interactive" value="false"/>
   </include>
 
   <!-- 雷达点云：/livox/lidar (CustomMsg) -> /cloud_registered (PointCloud2, world 系) -->
-  <include if="$(arg sim)" file="$(find simulation)/launch/cloud_register_mapping.launch"/>
+  <include if="$(arg sim)" file="$(find simulation)/launch/cloud_register_mapping.launch">
+    <arg name="model_name" value="iris"/>
+  </include>
 
   <!-- 点云感知：门/环/障碍方位（输出任务书坐标） -->
   <node pkg="perception" type="perception_node" name="perception_node" output="screen">
