@@ -3,6 +3,11 @@
 set -e
 cd "$(dirname "$0")/.."
 [ -f /opt/ros/noetic/setup.bash ] && source /opt/ros/noetic/setup.bash
+# 感知依赖仿真工作空间里的 livox_ros_driver2（如果存在就先 source）
+if [ -f "$HOME/airhust_ws/devel/setup.bash" ]; then
+  source "$HOME/airhust_ws/devel/setup.bash"
+  export CMAKE_PREFIX_PATH="$HOME/airhust_ws/devel:$CMAKE_PREFIX_PATH"
+fi
 catkin_make "$@"
 source devel/setup.bash
 echo "--- 包检查 ---"
