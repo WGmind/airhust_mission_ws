@@ -5,7 +5,8 @@ find_package(catkin REQUIRED)
 
 catkin_package()
 
-catkin_install_python(PROGRAMS scripts/spawn_random.py
+catkin_install_python(PROGRAMS scripts/map_to_world.py
+  scripts/spawn_random.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
 install(DIRECTORY launch worlds models

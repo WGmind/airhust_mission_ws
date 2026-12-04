@@ -21,13 +21,24 @@ t = TransformStamped()
 t.header.stamp = rospy.Time.now()
 t.header.frame_id = 'map'
 t.child_frame_id = 'iris::iris::livox_mid360::link'
+
+# 雷达插件发布的消息帧是 laser_livox（传感器名），而 Gazebo 只给了
+# 上面这个 link 的名字。补一条 link -> laser_livox 的单位变换，
+# 否则 perception_node 的 lookupTransform("map", "laser_livox") 永远是断的。
+
 t.transform.translation.x = -spawn_x
 t.transform.translation.y = -spawn_y
 t.transform.translation.z = -spawn_z
 t.transform.rotation.w = 1.0
 
+t_laser = TransformStamped()
+t_laser.header.stamp = t.header.stamp
+t_laser.header.frame_id = t.child_frame_id
+t_laser.child_frame_id = 'laser_livox'
+t_laser.transform.rotation.w = 1.0
+
 broadcaster = tf2_ros.StaticTransformBroadcaster()
-broadcaster.sendTransform(t)
+broadcaster.sendTransform([t, t_laser])
 rospy.loginfo('static TF map -> gazebo world: (%.2f, %.2f, %.2f)',
               -spawn_x, -spawn_y, -spawn_z)
 rospy.spin()

@@ -43,5 +43,14 @@
         args="-10 0 0 0 0 0 world task 100"/>
 
   <!-- 总状态机 -->
-  <node pkg="mission_core" type="mission_node" name="mission_node" output="screen"/>
+  <!-- use_sim_truth：仅开发联调用。视觉队友代码未到、感知环心暂时不稳时，
+       允许 mission_node 退到 Gazebo 真值（ring / pad_* / 二维码文本）。
+       正式评测保持默认 false，走 /perception/*、/qr_result、/target_image。 -->
+  <arg name="use_sim_truth" default="false"/>
+  <!-- 第三阶段走门还是走环：ring（默认）/ door -->
+  <arg name="gate_mode" default="ring"/>
+  <node pkg="mission_core" type="mission_node" name="mission_node" output="screen">
+    <param name="vision/use_sim_truth" value="$(arg use_sim_truth)"/>
+    <param name="gate/mode" value="$(arg gate_mode)"/>
+  </node>
 </launch>

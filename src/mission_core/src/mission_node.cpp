@@ -1,28 +1,83 @@
-// 第五关 mission_core：起飞 -> 避障(x 1->7) -> 悬停
-// 障碍输入：团队约定的 /obstacle_grid（任务书坐标）
-// 规划：A* + 视线简化；跟踪：前瞻纯跟踪 + 近距离斥力兜底 + 按净距限速
+// 第五关 mission_core：起飞 -> 避障 -> 穿门/穿环 -> 视觉识别 -> 降落
+//
+// 主程序结构参考关2的 template.cpp：
+//   - 全局 mission_num / if_debug / err_max，主循环用 switch 推进任务；
+//   - 起飞段先在原地升到 ALTITUDE，稳定后再进入任务；
+//   - 算法部分仍然放在 mission::GridMap / PathFollower / A* 里（类保留）。
+//
+// 坐标系：任务书坐标（x 0~17, y 0~-8）是公共语言；
+//         发 setpoint 前统一 task -> odom（起飞点 (0.5,-4)）。
+//
+// 输入：
+//   /obstacle_grid                 避障栅格（任务书坐标）
+//   /perception/gate_center        门洞中心（任务书坐标）
+//   /perception/ring_pose          环心（任务书坐标）
+//   /qr_result                     二维码识别结果（视觉队友）
+//   /target_image                  目标图片位姿（视觉队友）
+// 输出：
+//   /mavros/setpoint_raw/local     控制指令
+//   /mission/phase                 当前阶段（10 Hz）
 #include <ros/ros.h>
 
+#include <gazebo_msgs/ModelStates.h>
+#include <geometry_msgs/Point.h>
+#include <geometry_msgs/PoseStamped.h>
 #include <mavros_msgs/CommandBool.h>
 #include <mavros_msgs/PositionTarget.h>
 #include <mavros_msgs/SetMode.h>
 #include <mavros_msgs/State.h>
 #include <mission_msgs/Phase.h>
+#include <mission_msgs/QrResult.h>
+#include <mission_msgs/TargetPose.h>
 #include <nav_msgs/OccupancyGrid.h>
 #include <nav_msgs/Odometry.h>
+#include <std_msgs/String.h>
 
 #include <algorithm>
 #include <clocale>
 #include <cmath>
+#include <iostream>
 #include <string>
+#include <vector>
 
 #include "coord.h"
 #include "mission_core/astar.h"
 #include "mission_core/controller.h"
 #include "mission_core/grid_map.h"
 
+using std::cout;
+using std::endl;
+
+// ==================== 全局变量定义 ====================
+int mission_num = 0;      // 当前任务阶段，与 /mission/phase 的编号一致
+float if_debug = 1;       // 1: 自动切 OFFBOARD / 解锁；0: 等遥控器切
+float err_max = 0.2;      // 到点判据 [m]
+float ALTITUDE = 1.2f;    // 巡航高度 [m]
+
+// 飞控状态、里程计（和关2 template 一样，回调里只存数据）
+mavros_msgs::State current_state;
+nav_msgs::Odometry local_pos;
+ros::Time last_odom_time;
+
+void state_cb(const mavros_msgs::State::ConstPtr& msg) { current_state = *msg; }
+
+void local_pos_cb(const nav_msgs::Odometry::ConstPtr& msg) {
+  local_pos = *msg;
+  last_odom_time = ros::Time::now();
+}
+
+void print_param() {
+  std::cout << "=== 控制参数 ===" << std::endl;
+  std::cout << "err_max: " << err_max << std::endl;
+  std::cout << "ALTITUDE: " << ALTITUDE << std::endl;
+  std::cout << "if_debug: " << if_debug << std::endl;
+  if (if_debug == 1) cout << "自动offboard" << std::endl;
+  else cout << "遥控器offboard" << std::endl;
+}
+
 namespace {
 
+// 阶段编号（与 docs/接口约定.md 一致）
 constexpr uint8_t PHASE_IDLE = 0;
 constexpr uint8_t PHASE_TAKEOFF = 1;
 constexpr uint8_t PHASE_AVOID = 2;
@@ -35,26 +90,31 @@ constexpr uint8_t PHASE_DONE = 6;
 constexpr uint16_t MASK_POS = 8 + 16 + 32 + 64 + 128 + 256 + 512 + 2048;
 constexpr uint16_t MASK_VEL = 1 + 2 + 32 + 64 + 128 + 256 + 512 + 2048;
 
-class MissionNode {
+}  // namespace
+
+// ==================== 任务类 ====================
+// 把算法和阶段状态收在一起；main() 只负责和 template.cpp 一样的调度。
+class Mission {
  public:
-  MissionNode() : nh_(), pnh_("~") {
+  Mission(ros::NodeHandle& nh, ros::NodeHandle& pnh) : nh_(nh), pnh_(pnh) {
+    // ---------- 参数读取 ----------
     nh_.param("coord/task_origin_x", cp_.task_origin_x, 0.5);
     nh_.param("coord/task_origin_y", cp_.task_origin_y, -4.0);
     nh_.param("coord/world_offset_x", cp_.world_offset_x, -10.0);
 
-    nh_.param("avoidance/altitude", altitude_, 1.2);
+    nh_.param("avoidance/altitude", altitude_, static_cast<double>(ALTITUDE));
+    ALTITUDE = static_cast<float>(altitude_);
     nh_.param("avoidance/goal_x", goal_task_.x, 7.5);
     nh_.param("avoidance/goal_y", goal_task_.y, -4.0);
-    nh_.param("avoidance/control_rate", rate_hz_, 30.0);
 
     nh_.param("avoidance/lookahead", ctrl_.lookahead, ctrl_.lookahead);
     nh_.param("avoidance/goal_tol", ctrl_.goal_tol, ctrl_.goal_tol);
-    nh_.param("avoidance/extra_inflation", extra_inflation_, 0.10);
+    nh_.param("avoidance/extra_inflation", extra_inflation_, 0.15);
     nh_.param("avoidance/grid_inflation", grid_inflation_, 0.25);
     nh_.param("avoidance/grid_res", half_cell_, 0.1);
     grid_inflation_ = std::max(0.0, grid_inflation_);
     half_cell_ *= 0.5;
-    nh_.param("avoidance/clear_gain", clear_gain_, 0.15);
+    nh_.param("avoidance/clear_gain", clear_gain_, 0.30);
     nh_.param("avoidance/apf/R_out", ctrl_.R_out, ctrl_.R_out);
     nh_.param("avoidance/apf/R_in", ctrl_.R_in, ctrl_.R_in);
     nh_.param("avoidance/apf/p_R", ctrl_.p_R, ctrl_.p_R);
@@ -65,139 +125,82 @@ class MissionNode {
     nh_.param("avoidance/speed/k_clear", ctrl_.k_clear, ctrl_.k_clear);
     nh_.param("avoidance/speed/a_max", ctrl_.a_max, ctrl_.a_max);
 
-    state_sub_ = nh_.subscribe("/mavros/state", 10, &MissionNode::onState, this);
-    odom_sub_ = nh_.subscribe("/mavros/local_position/odom", 1, &MissionNode::onOdom, this);
-    grid_sub_ = nh_.subscribe("/obstacle_grid", 1, &MissionNode::onGrid, this);
+    // 穿门 / 穿环：默认走环（门区在 y 0~-3，环区在 y -3~-6，
+    // 避障结束后飞机就在 y≈-4，离环更近）
+    pnh_.param<std::string>("gate/mode", gate_mode_, "ring");
+    pnh_.param("gate/timeout", gate_timeout_, 5.0);
+    pnh_.param("gate/v_max", gate_vmax_, 0.5);
 
-    sp_pub_ = nh_.advertise<mavros_msgs::PositionTarget>("/mavros/setpoint_raw/local", 10);
+    // 视觉：队友代码未到之前，仿真里可以用真值把全流程跑通
+    pnh_.param("vision/use_sim_truth", use_sim_truth_, false);
+    pnh_.param("vision/qr_x", qr_x_, 13.5);
+    pnh_.param("vision/qr_y", qr_y_, -4.0);
+    pnh_.param("vision/image_x", image_x_, 15.5);
+    pnh_.param("vision/wait", vision_wait_, 3.0);
+
+    // ---------- 订阅 ----------
+    grid_sub_ = nh_.subscribe("/obstacle_grid", 1, &Mission::onGrid, this);
+    gate_sub_ = nh_.subscribe("/perception/gate_center", 1, &Mission::onGate, this);
+    ring_sub_ = nh_.subscribe("/perception/ring_pose", 1, &Mission::onRing, this);
+    qr_sub_ = nh_.subscribe("/qr_result", 1, &Mission::onQrResult, this);
+    qr_truth_sub_ = nh_.subscribe("/mission/qr_text", 1, &Mission::onQrTruth, this);
+    target_sub_ = nh_.subscribe("/target_image", 1, &Mission::onTargetImage, this);
+    model_sub_ = nh_.subscribe("/gazebo/model_states", 1, &Mission::onModelStates, this);
+
+    // ---------- 发布 ----------
     phase_pub_ = nh_.advertise<mission_msgs::Phase>("/mission/phase", 10);
 
-    ROS_INFO("mission_node: alt=%.2f goal=task(%.2f,%.2f) rate=%.0fHz",
-             altitude_, goal_task_.x, goal_task_.y, rate_hz_);
+    // ---------- 服务 ----------
+    set_mode_client_ = nh_.serviceClient<mavros_msgs::SetMode>("mavros/set_mode");
+
+    setpoint_.coordinate_frame = mavros_msgs::PositionTarget::FRAME_LOCAL_NED;
+    setpoint_.yaw = 0.0;
+
+    ROS_INFO("mission_node: alt=%.2f avoid_goal=task(%.2f,%.2f) gate=%s sim_truth=%d",
+             altitude_, goal_task_.x, goal_task_.y, gate_mode_.c_str(),
+             static_cast<int>(use_sim_truth_));
   }
 
-  void run() {
-    ros::Rate rate(rate_hz_);
-    while (ros::ok()) {
-      ros::spinOnce();
-      const ros::Time now = ros::Time::now();
+  const mavros_msgs::PositionTarget& setpoint() const { return setpoint_; }
 
-      // 用实际循环间隔做 dt（clamp 到 [0.01, 0.2] s），循环偶发变慢时加速度限幅仍然正确
-      if (!last_loop_time_.isZero()) {
-        dt_ = std::min(0.2, std::max(0.01, (now - last_loop_time_).toSec()));
-      }
-      last_loop_time_ = now;
+  // ---------- 起飞：原地升到 ALTITUDE，稳定悬停 3 秒 ----------
+  bool takeoffStep(const ros::Time& now) {
+    // 起飞点固定悬停，不要追着当前位置跑，否则会慢慢漂离 H 标
+    publishHoldTask(cp_.task_origin_x, cp_.task_origin_y, altitude_);
 
-      if (!has_odom_) { rate.sleep(); continue; }
+    if (local_pos.header.stamp.isZero()) return false;
 
-      if (!origin_set_) {
-        origin_x_ = odom_.pose.pose.position.x;
-        origin_y_ = odom_.pose.pose.position.y;
-        origin_set_ = true;
-        ROS_INFO("记录起飞点 odom(%.2f, %.2f)", origin_x_, origin_y_);
-      }
-
-      requestModeAndArm(now);
-
-      switch (phase_) {
-        case PHASE_IDLE: doIdle(); break;
-        case PHASE_TAKEOFF: doTakeoff(now); break;
-        case PHASE_AVOID: doAvoid(now); break;
-        case PHASE_DONE:
-        default: doHold(); break;
-      }
-
-      if ((now - last_phase_pub_).toSec() > 0.1) {
-        publishPhase();
-        last_phase_pub_ = now;
-      }
-      if ((now - last_log_).toSec() > 1.0) {
-        logStatus(now);
-        last_log_ = now;
-      }
-      rate.sleep();
-    }
-  }
-
- private:
-  void onState(const mavros_msgs::State::ConstPtr& msg) { state_ = *msg; }
-
-  void onOdom(const nav_msgs::Odometry::ConstPtr& msg) {
-    odom_ = *msg;
-    has_odom_ = true;
-    last_odom_time_ = ros::Time::now();
-  }
-
-  void onGrid(const nav_msgs::OccupancyGrid::ConstPtr& msg) {
-    // 只算一次距离场；安全距离 clear 在规划/控制时作为参数传入
-    grid_.fromMsg(*msg);
-    has_grid_ = true;
-  }
-
-  void requestModeAndArm(const ros::Time& now) {
-    if (!state_.connected) return;
-    if (state_.mode != "OFFBOARD") {
-      if ((now - last_req_).toSec() > 3.0) {
-        mavros_msgs::SetMode srv;
-        srv.request.custom_mode = "OFFBOARD";
-        if (set_mode_client_.call(srv) && srv.response.mode_sent) {
-          ROS_INFO("请求 OFFBOARD");
-        }
-        last_req_ = now;
-      }
-    } else if (!state_.armed) {
-      if ((now - last_arm_).toSec() > 3.0) {
-        mavros_msgs::CommandBool srv;
-        srv.request.value = true;
-        if (arming_client_.call(srv) && srv.response.success) {
-          ROS_INFO("请求解锁");
-        }
-        last_arm_ = now;
-      }
-    }
-  }
-
-  void doIdle() {
-    publishHold(origin_x_, origin_y_, altitude_);
-    if (state_.mode == "OFFBOARD" && state_.armed) {
-      phase_ = PHASE_TAKEOFF;
-      stable_since_ = ros::Time(0);
-      ROS_INFO("已解锁并进入 OFFBOARD，开始起飞");
-    }
-  }
-
-  void doTakeoff(const ros::Time& now) {
-    publishHold(origin_x_, origin_y_, altitude_);
-    if (std::fabs(odom_.pose.pose.position.z - altitude_) < 0.15) {
-      if (stable_since_.isZero()) stable_since_ = now;
-      if ((now - stable_since_).toSec() > 0.8) {
-        phase_ = PHASE_AVOID;
+    if (std::fabs(curOdomZ() - altitude_) < 0.15) {
+      if (takeoff_stable_.isZero()) takeoff_stable_ = now;
+      if ((now - takeoff_stable_).toSec() >= 3.0) {
+        ROS_INFO("到达 %.2f m 并稳定悬停 3 s", altitude_);
         takeoff_done_ = now;
-        ROS_INFO("到达 %.2f m，进入避障阶段", altitude_);
+        return true;
       }
     } else {
-      stable_since_ = ros::Time(0);
+      takeoff_stable_ = ros::Time(0);
     }
+    return false;
   }
 
-  void doAvoid(const ros::Time& now) {
-    const double tx = odom_.pose.pose.position.x + cp_.task_origin_x;
-    const double ty = odom_.pose.pose.position.y + cp_.task_origin_y;
+  // ---------- 避障：A* + 纯跟踪 ----------
+  bool avoidStep(const ros::Time& now) {
+    const double tx = curTaskX();
+    const double ty = curTaskY();
 
-    if (!has_grid_ || !grid_.ready) {
-      publishHold(odom_.pose.pose.position.x, odom_.pose.pose.position.y, altitude_);
-      if ((now - last_plan_).toSec() > 1.0) {
-        ROS_WARN("等待 /obstacle_grid ...");
-        last_plan_ = now;
-      }
-      return;
+    if (!grid_.ready) {
+      // 栅格还没起来：先回起飞点上方等，避免在墙边漂
+      publishHoldTask(cp_.task_origin_x, cp_.task_origin_y, altitude_);
+      ROS_WARN_THROTTLE(1.0, "等待 /obstacle_grid ...");
+      return false;
     }
 
     // odom 断流时不拿旧位姿继续控制
-    if ((now - last_odom_time_).toSec() > 0.3) {
-      publishHold(odom_.pose.pose.position.x, odom_.pose.pose.position.y, altitude_);
-      ROS_WARN_THROTTLE(1.0, "odom 超时 %.2f s，保持位置", (now - last_odom_time_).toSec());
-      return;
+    if ((now - last_odom_time).toSec() > 0.3) {
+      publishHoldTask(tx, ty, altitude_);
+      ROS_WARN_THROTTLE(1.0, "odom 超时 %.2f s，保持位置",
+                        (now - last_odom_time).toSec());
+      return false;
     }
 
     const mission::Pt pos{tx, ty};
@@ -208,8 +211,8 @@ class MissionNode {
     }
 
     if (!planned_) {
-      publishHold(odom_.pose.pose.position.x, odom_.pose.pose.position.y, altitude_);
-      return;
+      publishHoldTask(tx, ty, altitude_);
+      return false;
     }
 
     // 几个口径分开记：
@@ -221,13 +224,15 @@ class MissionNode {
     const double d_signed = d_raw - active_clear_;
     const double d_boundary = std::max(0.0, d_raw - half_cell_);
     min_boundary_ = std::min(min_boundary_, d_boundary);
-    min_surface_  = std::min(min_surface_,  d_boundary + grid_inflation_);
+    min_surface_ = std::min(min_surface_, d_boundary + grid_inflation_);
 
     // 每个控制周期都评估"坏"，只在动作上加 0.4 s 闸门 + 连续 3 次迟滞
     const double dev = distToPath(pos);
     // 判据用有符号净距：d_signed=0 就是规划时留的余量边界，路径本身贴着它走，
     // 因此留 5 cm 死区，避免跟踪噪声每周期都触发重规划；真正吃掉余量才重算。
-    const bool bad = (d_signed < -0.3 * active_clear_) || (dev > 0.8);
+    // 起飞区 x<1.0 离左墙只有 0.5 m，膨胀后天然贴着边界，这里不按净距重规划。
+    const bool start_zone = (tx < 1.0);
+    const bool bad = (!start_zone && (d_signed < -0.05)) || (dev > 0.8);
     replan_cnt_ = bad ? replan_cnt_ + 1 : 0;
     if (replan_cnt_ >= 3 && (now - last_plan_).toSec() > 0.4) {
       replan_cnt_ = 0;
@@ -238,22 +243,556 @@ class MissionNode {
 
     double vx = 0.0, vy = 0.0;
     follower_.step(grid_, pos, dt_, ctrl_, active_clear_, vx, vy);
-    publishVel(vx, vy, altitude_);
+    publishVelTask(vx, vy, altitude_);
 
     // 到达判定只认固定目标点：不依赖路径末端，终点被重规划挪动也不会误判
     const bool at_goal =
         std::hypot(tx - goal_task_.x, ty - goal_task_.y) < ctrl_.goal_tol;
     if (at_goal || tx >= goal_task_.x - 0.1) {
-      phase_ = PHASE_DONE;
-      // 锁定悬停点：停在目标点，而不是每周期追着当前位置跑
-      hold_x_ = goal_task_.x - cp_.task_origin_x;
-      hold_y_ = goal_task_.y - cp_.task_origin_y;
-      hold_latched_ = true;
-      ROS_INFO("穿越完成：task x=%.2f，用时 %.1f s | 到安全边界最小 %.2f m，到障碍表面最小 %.2f m",
+      ROS_INFO("穿越避障区完成：task x=%.2f，用时 %.1f s | 到安全边界最小 %.2f m，到障碍表面最小 %.2f m",
                tx, (now - takeoff_done_).toSec(), min_boundary_, min_surface_);
+      // 清掉避障路径，后面的阶段不再用 A*
+      planned_ = false;
+      path_.clear();
+      follower_.reset();
+      return true;
+    }
+
+    // 速度指令≈0 但还没到目标：多半是拐角处前瞻点被膨胀格挡住、
+    // 引力退化成 0，而 dev/d_signed 又都没到重规划阈值。
+    // 连续 1 s 几乎不动，就按当前位置重规划一次，避免永久悬停。
+    if (std::hypot(vx, vy) < 0.05) {
+      if (stuck_since_.isZero()) stuck_since_ = now;
+      if ((now - stuck_since_).toSec() > 1.0) {
+        stuck_since_ = now;
+        ROS_WARN("避障速度指令≈0（d_signed=%.2f dev=%.2f），按当前位置重规划脱困",
+                 d_signed, dev);
+        planPath(tx, ty);
+      }
+    } else {
+      stuck_since_ = ros::Time(0);
+    }
+    return false;
+  }
+
+  // ---------- 穿门 / 穿环 ----------
+  bool gateStep(const ros::Time& now) {
+    if (!gate_started_) {
+      gate_started_ = true;
+      gate_enter_time_ = now;
+      gate_stage_ = 0;
+      ROS_INFO("进入穿%s阶段", gate_mode_ == "door" ? "门" : "环");
+    }
+    if (gate_mode_ == "door") return doorStep(now);
+    return ringStep(now);
+  }
+
+  // ---------- 视觉：二维码 -> 目标图片 ----------
+  bool visionStep(const ros::Time& now) {
+    if (!vision_started_) {
+      vision_started_ = true;
+      vision_stage_ = 0;
+      vision_stage_time_ = now;
+      ROS_INFO("进入视觉识别阶段");
+    }
+
+    switch (vision_stage_) {
+      // 1) 飞到二维码上方
+      case 0:
+        if (gotoTask(qr_x_, qr_y_, altitude_, 0.7, 0.25, now, 0.3)) {
+          vision_stage_ = 1;
+          vision_arrive_ = now;
+          ROS_INFO("到达二维码上方 task(%.2f, %.2f)，等待识别结果", qr_x_, qr_y_);
+        }
+        break;
+
+      // 2) 等二维码内容：优先 /qr_result，仿真期可退到 /mission/qr_text
+      case 1: {
+        publishHoldTask(qr_x_, qr_y_, altitude_);
+        // 识别结果是一次性的，30 s 内都算有效（防止用到上一局的旧消息）
+        if (qr_result_valid_ && validText(qr_text_) &&
+            (now - qr_stamp_).toSec() < 30.0) {
+          qr_answer_ = qr_text_;
+        } else if (use_sim_truth_ && qr_truth_valid_ && validText(qr_truth_) &&
+                   (now - vision_arrive_).toSec() > vision_wait_) {
+          qr_answer_ = qr_truth_;
+          ROS_WARN_ONCE("视觉节点未发 /qr_result，仿真期用 /mission/qr_text 真值：%s",
+                        qr_answer_.c_str());
+        }
+        if (!qr_answer_.empty()) {
+          ROS_INFO("二维码内容：%s", qr_answer_.c_str());
+          vision_stage_ = 2;
+          vision_stage_time_ = now;
+          resolveTargetImage();
+        }
+        break;
+      }
+
+      // 3) 飞到目标图片上方
+      case 2: {
+        if (!target_resolved_) {
+          publishHoldTask(qr_x_, qr_y_, altitude_);
+          // /target_image 可能晚到；没有就按参数用仿真真值兜底
+          if ((now - last_target_try_).toSec() > 0.5) {
+            last_target_try_ = now;
+            resolveTargetImage();
+          }
+          if (!target_resolved_) {
+            ROS_WARN_THROTTLE(2.0, "等待目标图片位姿 /target_image ...");
+            break;
+          }
+        }
+        if (gotoTask(target_x_, target_y_, altitude_, 0.7, 0.2, now, 0.5)) {
+          land_x_ = target_x_;
+          land_y_ = target_y_;
+          ROS_INFO("到达目标图片上方 task(%.2f, %.2f)，准备降落", land_x_, land_y_);
+          return true;
+        }
+        break;
+      }
+    }
+    return false;
+  }
+
+  // ---------- 降落 ----------
+  bool landStep(const ros::Time& now) {
+    if (!land_started_) {
+      land_started_ = true;
+      land_enter_time_ = now;
+      land_request_time_ = ros::Time(0);
+      ROS_INFO("在 task(%.2f, %.2f) 上方准备 AUTO.LAND", land_x_, land_y_);
+    }
+
+    // 切模式之前先压在图片正上方。gotoTask 是速度控制，到点时可能还带
+    // 0.2~0.3 m/s 的残余速度；若立刻 AUTO.LAND，PX4 会带着这段速度落地，
+    // 实测会偏出图片中心 0.3 m。这里改用位置保持，等速度降下来再切模式。
+    publishHoldTask(land_x_, land_y_, altitude_);
+
+    const double hspeed = std::hypot(local_pos.twist.twist.linear.x,
+                                     local_pos.twist.twist.linear.y);
+    const double held = (now - land_enter_time_).toSec();
+    const bool settled = held > 1.5 && hspeed < 0.12;
+    // 兜底：位置/速度反馈异常时，最多等 5 s 也必须落下去
+    if ((settled || held > 5.0) && (now - land_request_time_).toSec() > 2.0) {
+      mavros_msgs::SetMode srv;
+      srv.request.custom_mode = "AUTO.LAND";
+      if (set_mode_client_.call(srv) && srv.response.mode_sent) {
+        ROS_INFO("请求 AUTO.LAND");
+      } else {
+        ROS_WARN_THROTTLE(2.0, "AUTO.LAND 请求失败（当前模式 %s）",
+                          current_state.mode.c_str());
+      }
+      land_request_time_ = now;
+    }
+
+    if (!current_state.armed) {
+      ROS_INFO("飞控已上锁，降落完成");
+      return true;
+    }
+    if (curOdomZ() < 0.12) {
+      if (land_low_time_.isZero()) land_low_time_ = now;
+      if ((now - land_low_time_).toSec() > 2.0) {
+        ROS_INFO("高度低于 0.12 m，降落完成");
+        return true;
+      }
+    } else {
+      land_low_time_ = ros::Time(0);
+    }
+    return false;
+  }
+
+  void doneStep(const ros::Time& now) {
+    (void)now;
+    if (!done_logged_) {
+      done_logged_ = true;
+      ROS_INFO("========== 第五关全流程完成 ==========");
     }
   }
 
+  // ---------- 阶段发布 / 日志 ----------
+  void publishPhase(int phase) {
+    const ros::Time now = ros::Time::now();
+    if (!last_phase_pub_.isZero() && (now - last_phase_pub_).toSec() < 0.1) return;
+    last_phase_pub_ = now;
+
+    mission_msgs::Phase msg;
+    msg.header.stamp = now;
+    msg.header.frame_id = "map";
+    msg.phase = static_cast<uint8_t>(phase);
+    switch (phase) {
+      case PHASE_IDLE: msg.note = "idle"; break;
+      case PHASE_TAKEOFF: msg.note = "takeoff"; break;
+      case PHASE_AVOID: msg.note = "avoid"; break;
+      case PHASE_GATE: msg.note = "gate_ring"; break;
+      case PHASE_VISION: msg.note = "vision"; break;
+      case PHASE_LAND: msg.note = "land"; break;
+      case PHASE_DONE: msg.note = "done"; break;
+      default: msg.note = "other"; break;
+    }
+    phase_pub_.publish(msg);
+  }
+
+  void logStatus(int phase, const ros::Time& now) {
+    if (!last_log_.isZero() && (now - last_log_).toSec() < 1.0) return;
+    last_log_ = now;
+    const double tx = curTaskX();
+    const double ty = curTaskY();
+    const double d = grid_.ready
+                         ? static_cast<double>(grid_.distAt(tx, ty)) - active_clear_
+                         : -1.0;
+    ROS_INFO("[phase %d] task(%.2f, %.2f) z=%.2f d_signed=%.2f v=(%.2f, %.2f)",
+             phase, tx, ty, curOdomZ(), d, last_vx_, last_vy_);
+  }
+
+ private:
+  // ==================== 回调 ====================
+  void onGrid(const nav_msgs::OccupancyGrid::ConstPtr& msg) {
+    // 只算一次距离场；安全距离 clear 在规划/控制时作为参数传入
+    grid_.fromMsg(*msg);
+  }
+
+  void onGate(const geometry_msgs::Point::ConstPtr& msg) {
+    if (!std::isfinite(msg->x) || !std::isfinite(msg->y)) {
+      gate_valid_ = false;
+      return;
+    }
+    double x = msg->x, y = msg->y;
+    // 兼容未做 task 转换的感知节点：门区任务 y ∈ [-3,0]，map/odom y 会 > 0
+    if (y > 0.5) {
+      x += cp_.task_origin_x;
+      y += cp_.task_origin_y;
+    }
+    gate_det_x_ = x;
+    gate_det_y_ = y;
+    gate_valid_ = true;
+    gate_stamp_ = ros::Time::now();
+
+    // 门心是静态的：雷达斜视角暂时看不到门洞时（当前帧 NaN），
+    // 仍可用最近一次有效值把飞机退到过渡区、把 y 对正。
+    gate_last_x_ = x;
+    gate_last_y_ = y;
+    gate_last_valid_ = true;
+    gate_last_stamp_ = gate_stamp_;
+  }
+
+  void onRing(const geometry_msgs::PoseStamped::ConstPtr& msg) {
+    const auto& p = msg->pose.position;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      ring_valid_ = false;
+      return;
+    }
+    double x = p.x, y = p.y;
+    // 兼容未做 task 转换的感知节点：穿环区任务 y ∈ [-5.3,-3.7]
+    if (y > -3.0) {
+      x += cp_.task_origin_x;
+      y += cp_.task_origin_y;
+    }
+    ring_det_x_ = x;
+    ring_det_y_ = y;
+    ring_valid_ = true;
+    ring_stamp_ = ros::Time::now();
+  }
+
+  void onQrResult(const mission_msgs::QrResult::ConstPtr& msg) {
+    if (!validText(msg->text)) return;
+    qr_text_ = msg->text;
+    qr_stamp_ = ros::Time::now();
+    qr_result_valid_ = true;
+  }
+
+  void onQrTruth(const std_msgs::String::ConstPtr& msg) {
+    qr_truth_ = msg->data;
+    qr_truth_valid_ = !qr_truth_.empty();
+  }
+
+  void onTargetImage(const mission_msgs::TargetPose::ConstPtr& msg) {
+    const auto& p = msg->pose.pose.position;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) return;
+    double x = p.x, y = p.y;
+    // msg 注释写"世界系"，接口约定写"任务书坐标"。按 frame_id / 数值兼容：
+    // 视觉区 task x = 15.5，world x = 5.5。
+    const std::string& f = msg->pose.header.frame_id;
+    if (f == "world" || f == "gazebo" || x < 10.0) {
+      x -= cp_.world_offset_x;   // world -> task（world_offset_x = -10）
+    }
+    target_x_ = x;
+    target_y_ = y;
+    target_label_ = msg->label;
+    target_stamp_ = ros::Time::now();
+    target_valid_ = true;
+  }
+
+  void onModelStates(const gazebo_msgs::ModelStates::ConstPtr& msg) {
+    models_ = *msg;
+    has_models_ = true;
+  }
+
+  // ==================== 工具函数 ====================
+  static bool validText(const std::string& s) {
+    return s == "doubao" || s == "qianwen" || s == "pangu";
+  }
+
+  double curTaskX() const { return local_pos.pose.pose.position.x + cp_.task_origin_x; }
+  double curTaskY() const { return local_pos.pose.pose.position.y + cp_.task_origin_y; }
+  double curOdomZ() const { return local_pos.pose.pose.position.z; }
+
+  // 位置保持（task -> odom）
+  void publishHoldTask(double tx, double ty, double z) {
+    setpoint_.type_mask = MASK_POS;
+    setpoint_.position.x = tx - cp_.task_origin_x;
+    setpoint_.position.y = ty - cp_.task_origin_y;
+    setpoint_.position.z = z;
+    setpoint_.yaw = 0.0;
+    last_vx_ = last_vy_ = 0.0;
+  }
+
+  // xy 速度 + z 位置（任务书系与 odom 系只差平移，速度同向）
+  void publishVelTask(double vx, double vy, double z) {
+    setpoint_.type_mask = MASK_VEL;
+    setpoint_.velocity.x = vx;
+    setpoint_.velocity.y = vy;
+    setpoint_.position.z = z;
+    setpoint_.yaw = 0.0;
+    last_vx_ = vx;
+    last_vy_ = vy;
+  }
+
+  // 位置 P 控制 -> 限速速度指令；到点并稳定 settle 秒后返回 true
+  bool gotoTask(double tx, double ty, double z, double vmax, double tol,
+                const ros::Time& now, double settle) {
+    // 目标变了就重置"到点稳定"计时
+    if (std::fabs(tx - nav_tx_) > 0.05 || std::fabs(ty - nav_ty_) > 0.05 ||
+        std::fabs(z - nav_tz_) > 0.05) {
+      nav_tx_ = tx;
+      nav_ty_ = ty;
+      nav_tz_ = z;
+      settle_since_ = ros::Time(0);
+    }
+
+    const double ex = tx - curTaskX();
+    const double ey = ty - curTaskY();
+    const double dist = std::hypot(ex, ey);
+
+    // P 增益 1.5，速度限幅
+    double vx = 1.5 * ex;
+    double vy = 1.5 * ey;
+    const double vn = std::hypot(vx, vy);
+    if (vn > vmax && vn > 1e-9) {
+      vx *= vmax / vn;
+      vy *= vmax / vn;
+    }
+
+    // 加速度限幅，避免阶段切换时指令突变
+    double dt = last_nav_time_.isZero()
+                    ? (1.0 / 20.0)
+                    : (now - last_nav_time_).toSec();
+    last_nav_time_ = now;
+    dt = std::min(0.2, std::max(0.01, dt));
+    double dvx = vx - nav_vx_;
+    double dvy = vy - nav_vy_;
+    const double dv = std::hypot(dvx, dvy);
+    const double dvmax = 0.8 * dt;
+    if (dv > dvmax && dv > 1e-9) {
+      dvx *= dvmax / dv;
+      dvy *= dvmax / dv;
+    }
+    nav_vx_ += dvx;
+    nav_vy_ += dvy;
+    publishVelTask(nav_vx_, nav_vy_, z);
+
+    const bool near = dist < tol && std::fabs(curOdomZ() - z) < 0.15;
+    if (!near) {
+      settle_since_ = ros::Time(0);
+      return false;
+    }
+    if (settle_since_.isZero()) settle_since_ = now;
+    return (now - settle_since_).toSec() >= settle;
+  }
+
+  // ==================== 穿环 ====================
+  bool ringStep(const ros::Time& now) {
+    const double tx = curTaskX();
+    const double ty = curTaskY();
+
+    // 0) 等环检测：新鲜、在飞机前方、在穿环区内
+    if (ring_stage_ == 0) {
+      if (ring_valid_ && (now - ring_stamp_).toSec() < 0.5) {
+        const double dx = ring_det_x_ - tx;
+        if (dx > 0.3 && dx < 6.0 &&
+            ring_det_y_ < -3.0 && ring_det_y_ > -6.0) {
+          ring_x_ = ring_det_x_;
+          ring_y_ = ring_det_y_;
+          ring_stage_ = 1;
+          settle_since_ = ros::Time(0);
+          ROS_INFO("锁定方环：task(%.2f, %.2f)", ring_x_, ring_y_);
+        }
+      }
+      if (ring_stage_ == 0) {
+        publishHoldTask(tx, ty, altitude_);
+        ROS_WARN_THROTTLE(1.0, "等待 /perception/ring_pose ...");
+        if ((now - gate_enter_time_).toSec() > gate_timeout_) {
+          // 感知还没给出环心：仿真期允许退到 Gazebo 的 ring 模型真值，
+          // 只用于联调；实机/评测时 use_sim_truth_ 为 false。
+          double rx = 0.0, ry = 0.0;
+          if (use_sim_truth_ && findModelPose("ring", rx, ry)) {
+            ring_x_ = rx;
+            ring_y_ = ry;
+            ring_stage_ = 1;
+            settle_since_ = ros::Time(0);
+            ROS_WARN("环检测未就绪，仿真期用 Gazebo ring 真值：task(%.2f, %.2f)",
+                     rx, ry);
+          } else {
+            ROS_ERROR_ONCE("等待方环超时（%.1f s），保持悬停", gate_timeout_);
+          }
+        }
+        return false;
+      }
+    }
+
+    // 1) 对位：环心前 0.9 m，先把 y 对正
+    if (ring_stage_ == 1) {
+      if (gotoTask(ring_x_ - 0.9, ring_y_, altitude_, gate_vmax_, 0.25, now, 0.3)) {
+        ring_stage_ = 2;
+        settle_since_ = ros::Time(0);
+        ROS_INFO("环前对位完成，开始穿环");
+      }
+      return false;
+    }
+
+    // 2) 穿环：直线穿过环心，到环后 0.9 m
+    if (ring_stage_ == 2) {
+      const bool arrived =
+          gotoTask(ring_x_ + 0.9, ring_y_, altitude_, gate_vmax_ * 0.9, 0.25, now, 0.2);
+      if (arrived || tx > ring_x_ + 0.5) {
+        ROS_INFO("穿过方环：task x=%.2f", tx);
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  // ==================== 穿门 ====================
+  bool doorStep(const ros::Time& now) {
+    const double tx = curTaskX();
+    const double ty = curTaskY();
+
+    switch (door_stage_) {
+      // 0) 等门检测：只接受前方 3 m 内的那面墙，避免直接锁定 x=12 的远门
+      case 0:
+        if (gate_valid_ && (now - gate_stamp_).toSec() < 0.5) {
+          const double dx = gate_det_x_ - tx;
+          if (dx > 0.3 && dx < 3.0 &&
+              gate_det_x_ > 8.5 && gate_det_x_ < 12.6 &&
+              gate_det_y_ > -3.2 && gate_det_y_ < 0.2) {
+            gate_x_ = gate_det_x_;
+            gate_y_ = gate_det_y_;
+            // 从环区(y<-3)过来时，先从 x<8 的过渡区拐到门的 y，
+            // 否则直线会撞上 y=-3、x 8~12 的隔墙
+            door_stage_ = (tx < 7.9 && gate_y_ > -3.2) ? 1 : 2;
+            settle_since_ = ros::Time(0);
+            ROS_INFO("锁定门：task x=%.2f y=%.2f", gate_x_, gate_y_);
+          }
+        }
+        if (door_stage_ == 0) {
+          // 门还不在 3 m 内时不能原地悬停：飞机停在偏门心的位置，
+          // 近处那道墙的门洞会进入雷达的斜视角盲区，gate_center 反而变 NaN。
+          // 只要已知门 y，就先退到 x=7.6 的过渡区把 y 对正，
+          // 让近墙门洞正对雷达，再由下一帧检测锁定。
+          const bool have_fresh =
+              gate_valid_ && (now - gate_stamp_).toSec() < 0.5;
+          const bool have_last =
+              gate_last_valid_ && (now - gate_last_stamp_).toSec() < 10.0;
+          if (have_fresh && gate_det_y_ > -3.2 && gate_det_y_ < 0.2) {
+            gotoTask(7.6, gate_det_y_, altitude_, 0.5, 0.2, now, 0.2);
+          } else if (have_last && gate_last_y_ > -3.2 && gate_last_y_ < 0.2) {
+            // 当前帧看不到门洞，但门心是静态的，用最近一次有效值先把 y 对正
+            gotoTask(7.6, gate_last_y_, altitude_, 0.5, 0.2, now, 0.2);
+          } else {
+            publishHoldTask(tx, ty, altitude_);
+          }
+          ROS_WARN_THROTTLE(1.0, "等待 /perception/gate_center ...");
+          if ((now - gate_enter_time_).toSec() > gate_timeout_) {
+            ROS_ERROR_ONCE("等待门超时（%.1f s），保持悬停", gate_timeout_);
+          }
+          return false;
+        }
+        break;
+
+      // 1) 过渡区里先把 y 对到门洞
+      case 1:
+        if (gotoTask(7.6, gate_y_, altitude_, 0.6, 0.25, now, 0.3)) {
+          door_stage_ = 2;
+          settle_since_ = ros::Time(0);
+        }
+        break;
+
+      // 2) 门前 0.8 m 对位
+      case 2:
+        if (gotoTask(gate_x_ - 0.8, gate_y_, altitude_, gate_vmax_, 0.25, now, 0.3)) {
+          door_stage_ = 3;
+          settle_since_ = ros::Time(0);
+          ROS_INFO("门前对位完成，开始穿门");
+        }
+        break;
+
+      // 3) 穿门
+      case 3:
+        if (gotoTask(gate_x_ + 0.8, gate_y_, altitude_, gate_vmax_ * 0.9, 0.25,
+                     now, 0.2) ||
+            tx > gate_x_ + 0.5) {
+          ROS_INFO("穿过门 x=%.2f：task x=%.2f", gate_x_, tx);
+          if (tx > 12.2) return true;
+          // 门区有两道墙，穿完第一道继续找下一道
+          door_stage_ = 0;
+          gate_valid_ = false;
+          settle_since_ = ros::Time(0);
+        }
+        break;
+    }
+    return false;
+  }
+
+  // ==================== 视觉目标 ====================
+  void resolveTargetImage() {
+    // 视觉节点给的 /target_image 优先
+    if (target_valid_ && (ros::Time::now() - target_stamp_).toSec() < 30.0 &&
+        target_label_.find(qr_answer_) != std::string::npos) {
+      target_resolved_ = true;
+      ROS_INFO("使用 /target_image：%s task(%.2f, %.2f)", target_label_.c_str(),
+               target_x_, target_y_);
+      return;
+    }
+    // 队友代码未到：仿真期用 Gazebo 里的 pad_<name> 真值
+    if (use_sim_truth_) {
+      double tx = 0.0, ty = 0.0;
+      if (findPadPose(qr_answer_, tx, ty)) {
+        target_x_ = tx;
+        target_y_ = ty;
+        target_resolved_ = true;
+        ROS_WARN_ONCE("视觉节点未发 /target_image，仿真期用 pad_%s 真值 task(%.2f, %.2f)",
+                      qr_answer_.c_str(), tx, ty);
+      }
+    }
+  }
+
+  bool findModelPose(const std::string& model, double& tx, double& ty) const {
+    if (!has_models_) return false;
+    for (size_t i = 0; i < models_.name.size(); ++i) {
+      if (models_.name[i] == model) {
+        tx = models_.pose[i].position.x - cp_.world_offset_x;  // world -> task
+        ty = models_.pose[i].position.y;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool findPadPose(const std::string& name, double& tx, double& ty) const {
+    return findModelPose("pad_" + name, tx, ty);
+  }
+
+  // ==================== 避障规划 ====================
   double distToPath(const mission::Pt& p) const {
     if (path_.empty()) return 1e9;
     if (path_.size() == 1) {
@@ -289,8 +828,7 @@ class MissionNode {
         continue;
       }
 
-      if (k > 0)
-        ROS_WARN("A* 降级：clear=%.2f（第 %d 级）", clear, k + 1);
+      if (k > 0) ROS_WARN("A* 降级：clear=%.2f（第 %d 级）", clear, k + 1);
       path_ = mission::smoothPath(grid_, raw, clear);
       follower_.setPath(path_);
       active_clear_ = clear;
@@ -303,8 +841,8 @@ class MissionNode {
       // 路径上的最小净距（到占用边界）：太小说明这条路径是"钻缝"的，运行时容易蹭柱
       double min_d = 1e9;
       for (size_t i = 1; i < path_.size(); ++i) {
-        for (int k = 0; k <= 10; ++k) {
-          const double t = k / 10.0;
+        for (int k2 = 0; k2 <= 10; ++k2) {
+          const double t = k2 / 10.0;
           const double px = path_[i - 1].x + t * (path_[i].x - path_[i - 1].x);
           const double py = path_[i - 1].y + t * (path_[i].y - path_[i - 1].y);
           min_d = std::min(min_d, static_cast<double>(grid_.distAt(px, py)));
@@ -320,78 +858,15 @@ class MissionNode {
     ROS_ERROR("A* 三次尝试均无解（start task %.2f, %.2f）", tx, ty);
   }
 
-  void doHold() {
-    if (hold_latched_) {
-      publishHold(hold_x_, hold_y_, altitude_);
-    } else {
-      publishHold(odom_.pose.pose.position.x, odom_.pose.pose.position.y, altitude_);
-    }
-  }
-
-  void publishHold(double x, double y, double z) {
-    mavros_msgs::PositionTarget sp;
-    sp.header.stamp = ros::Time::now();
-    sp.coordinate_frame = mavros_msgs::PositionTarget::FRAME_LOCAL_NED;
-    sp.type_mask = MASK_POS;
-    sp.position.x = x;
-    sp.position.y = y;
-    sp.position.z = z;
-    sp.yaw = 0.0;
-    sp_pub_.publish(sp);
-  }
-
-  void publishVel(double vx, double vy, double z) {
-    mavros_msgs::PositionTarget sp;
-    sp.header.stamp = ros::Time::now();
-    sp.coordinate_frame = mavros_msgs::PositionTarget::FRAME_LOCAL_NED;
-    sp.type_mask = MASK_VEL;
-    sp.velocity.x = vx;
-    sp.velocity.y = vy;
-    sp.position.z = z;
-    sp.yaw = 0.0;
-    last_vx_ = vx;
-    last_vy_ = vy;
-    sp_pub_.publish(sp);
-  }
-
-  void publishPhase() {
-    mission_msgs::Phase msg;
-    msg.header.stamp = ros::Time::now();
-    msg.header.frame_id = "map";
-    msg.phase = phase_;
-    switch (phase_) {
-      case PHASE_IDLE: msg.note = "idle"; break;
-      case PHASE_TAKEOFF: msg.note = "takeoff"; break;
-      case PHASE_AVOID: msg.note = "avoid"; break;
-      case PHASE_DONE: msg.note = "avoid_done"; break;
-      default: msg.note = "other"; break;
-    }
-    phase_pub_.publish(msg);
-  }
-
-  void logStatus(const ros::Time& now) {
-    const double tx = odom_.pose.pose.position.x + cp_.task_origin_x;
-    const double ty = odom_.pose.pose.position.y + cp_.task_origin_y;
-    const double d = grid_.ready
-                         ? static_cast<double>(grid_.distAt(tx, ty)) - active_clear_
-                         : -1.0;
-    ROS_INFO("[phase %u] task(%.2f, %.2f) z=%.2f d_signed=%.2f v=(%.2f, %.2f)",
-             phase_, tx, ty, odom_.pose.pose.position.z, d,
-             last_vx_, last_vy_);
-    (void)now;
-  }
-
+  // ==================== 成员 ====================
   ros::NodeHandle nh_;
   ros::NodeHandle pnh_;
-  ros::Subscriber state_sub_, odom_sub_, grid_sub_;
-  ros::Publisher sp_pub_, phase_pub_;
-  ros::ServiceClient set_mode_client_ = nh_.serviceClient<mavros_msgs::SetMode>("mavros/set_mode");
-  ros::ServiceClient arming_client_ = nh_.serviceClient<mavros_msgs::CommandBool>("mavros/cmd/arming");
+  ros::Subscriber grid_sub_, gate_sub_, ring_sub_, qr_sub_, qr_truth_sub_;
+  ros::Subscriber target_sub_, model_sub_;
+  ros::Publisher phase_pub_;
+  ros::ServiceClient set_mode_client_;
 
-  mavros_msgs::State state_;
-  nav_msgs::Odometry odom_;
-  bool has_odom_ = false;
-  bool has_grid_ = false;
+  mavros_msgs::PositionTarget setpoint_;
 
   mission::GridMap grid_;
   mission::PathFollower follower_;
@@ -400,39 +875,222 @@ class MissionNode {
   mission::Pt goal_task_{7.5, -4.0};
 
   double altitude_ = 1.2;
-  double rate_hz_ = 30.0;
   double extra_inflation_ = 0.15;
   double clear_gain_ = 0.30;
   double active_clear_ = 0.15;   // 当前路径实际使用的安全距离
   int replan_cnt_ = 0;           // 重规划迟滞计数
-  double dt_ = 1.0 / 30.0;       // 实际循环间隔
+  double dt_ = 1.0 / 20.0;       // 实际循环间隔（由 setpoint 发布周期决定）
   std::vector<mission::Pt> path_;
   bool planned_ = false;
 
-  double origin_x_ = 0.0, origin_y_ = 0.0;
-  bool origin_set_ = false;
-  double hold_x_ = 0.0, hold_y_ = 0.0;
-  bool hold_latched_ = false;
-
-  uint8_t phase_ = PHASE_IDLE;
-  double min_clear_ = 1e9;        // 旧口径，保留兼容
-  double min_boundary_ = 1e9;     // 到安全边界的最小距离 [m]
-  double min_surface_ = 1e9;      // 到障碍表面的最小距离 [m]
-  double grid_inflation_ = 0.25;  // 感知栅格里烘焙的膨胀量 [m]
-  double half_cell_ = 0.05;       // 栅格半格补偿 [m]，读参数后按 res/2 更新
-  double last_vx_ = 0.0, last_vy_ = 0.0;
-
-  ros::Time last_req_, last_arm_, last_phase_pub_, last_log_, last_plan_, stable_since_;
+  // 起飞
+  ros::Time takeoff_stable_;
   ros::Time takeoff_done_;
-  ros::Time last_odom_time_, last_loop_time_;
+
+  // 穿门 / 穿环
+  std::string gate_mode_ = "ring";
+  bool gate_started_ = false;
+  int gate_stage_ = 0;          // 0 等待 / 1 对位 / 2 穿越 / 3 完成
+  ros::Time gate_enter_time_;
+  double gate_timeout_ = 5.0;
+  double gate_vmax_ = 0.5;
+  bool gate_valid_ = false;
+  double gate_det_x_ = 0.0, gate_det_y_ = 0.0;
+  ros::Time gate_stamp_;
+  double gate_x_ = 0.0, gate_y_ = 0.0;
+  bool gate_last_valid_ = false;
+  double gate_last_x_ = 0.0, gate_last_y_ = 0.0;
+  ros::Time gate_last_stamp_;
+  bool ring_valid_ = false;
+  double ring_det_x_ = 0.0, ring_det_y_ = 0.0;
+  ros::Time ring_stamp_;
+  int ring_stage_ = 0;          // 0 等待 / 1 对位 / 2 穿越
+  double ring_x_ = 0.0, ring_y_ = 0.0;
+  int door_stage_ = 0;          // 0 等待 / 1 过渡区 / 2 对位 / 3 穿越
+
+  // 视觉
+  bool use_sim_truth_ = false;
+  double qr_x_ = 13.5, qr_y_ = -4.0;
+  double image_x_ = 15.5;
+  double vision_wait_ = 3.0;
+  bool vision_started_ = false;
+  int vision_stage_ = 0;        // 0 去二维码 / 1 等识别 / 2 去图片
+  ros::Time vision_stage_time_, vision_arrive_;
+  bool qr_result_valid_ = false;
+  std::string qr_text_;
+  ros::Time qr_stamp_;
+  bool qr_truth_valid_ = false;
+  std::string qr_truth_;
+  std::string qr_answer_;
+  bool target_valid_ = false;
+  double target_x_ = 0.0, target_y_ = 0.0;
+  std::string target_label_;
+  ros::Time target_stamp_;
+  bool target_resolved_ = false;
+  ros::Time last_target_try_;
+  bool has_models_ = false;
+  gazebo_msgs::ModelStates models_;
+
+  // 降落
+  bool land_started_ = false;
+  double land_x_ = 0.0, land_y_ = 0.0;
+  ros::Time land_request_time_, land_low_time_, land_enter_time_;
+  bool done_logged_ = false;
+
+  // gotoTask 的内部状态
+  double nav_tx_ = 1e9, nav_ty_ = 1e9, nav_tz_ = 1e9;
+  double nav_vx_ = 0.0, nav_vy_ = 0.0;
+  ros::Time settle_since_, last_nav_time_;
+
+  // 日志
+  double last_vx_ = 0.0, last_vy_ = 0.0;
+  double min_boundary_ = 1e9;
+  double min_surface_ = 1e9;
+  double grid_inflation_ = 0.25;
+  double half_cell_ = 0.05;
+  ros::Time last_phase_pub_, last_log_, last_plan_, stuck_since_;
 };
 
-}  // namespace
-
+// ==================== main ====================
 int main(int argc, char** argv) {
+  // 防止中文输出乱码
   setlocale(LC_ALL, "");
+
+  // 初始化ROS节点
   ros::init(argc, argv, "mission_node");
-  MissionNode node;
-  node.run();
+  ros::NodeHandle nh;
+  ros::NodeHandle pnh("~");
+
+  // 订阅mavros相关话题
+  ros::Subscriber state_sub =
+      nh.subscribe<mavros_msgs::State>("mavros/state", 10, state_cb);
+  ros::Subscriber local_pos_sub = nh.subscribe<nav_msgs::Odometry>(
+      "/mavros/local_position/odom", 10, local_pos_cb);
+
+  // 发布无人机多维控制话题
+  ros::Publisher mavros_setpoint_pos_pub =
+      nh.advertise<mavros_msgs::PositionTarget>("/mavros/setpoint_raw/local", 100);
+
+  // 创建服务客户端
+  ros::ServiceClient arming_client =
+      nh.serviceClient<mavros_msgs::CommandBool>("mavros/cmd/arming");
+  ros::ServiceClient set_mode_client =
+      nh.serviceClient<mavros_msgs::SetMode>("mavros/set_mode");
+
+  // 设置话题发布频率，需要大于2Hz，飞控连接有500ms的心跳包
+  ros::Rate rate(20);
+
+  // 参数读取
+  nh.param<float>("if_debug", if_debug, 1.0f);
+  nh.param<float>("err_max", err_max, 0.2f);
+  nh.param<float>("avoidance/altitude", ALTITUDE, 1.2f);
+  print_param();
+
+  // 任务对象：算法、感知订阅、阶段状态都收在这里
+  Mission mission(nh, pnh);
+
+  // 等待连接到飞控
+  while (ros::ok() && !current_state.connected) {
+    ros::spinOnce();
+    rate.sleep();
+  }
+
+  // 定义客户端变量，设置为offboard模式
+  mavros_msgs::SetMode offb_set_mode;
+  offb_set_mode.request.custom_mode = "OFFBOARD";
+
+  // 定义客户端变量，请求无人机解锁
+  mavros_msgs::CommandBool arm_cmd;
+  arm_cmd.request.value = true;
+
+  // 记录当前时间，并赋值给变量last_request
+  ros::Time last_request = ros::Time::now();
+
+  // 起飞段：原地升到 ALTITUDE，稳定悬停 3 秒后再进任务
+  mission_num = PHASE_TAKEOFF;
+  while (ros::ok()) {
+    if (current_state.mode != "OFFBOARD" &&
+        (ros::Time::now() - last_request > ros::Duration(3.0))) {
+      if (if_debug == 1) {
+        if (set_mode_client.call(offb_set_mode) &&
+            offb_set_mode.response.mode_sent) {
+          ROS_INFO("Offboard enabled");
+        }
+      } else {
+        ROS_INFO("Waiting for OFFBOARD mode");
+      }
+      last_request = ros::Time::now();
+    } else {
+      if (!current_state.armed &&
+          (ros::Time::now() - last_request > ros::Duration(3.0))) {
+        if (arming_client.call(arm_cmd) && arm_cmd.response.success) {
+          ROS_INFO("Vehicle armed");
+        }
+        last_request = ros::Time::now();
+      }
+    }
+
+    if (mission.takeoffStep(ros::Time::now())) {
+      mission_num = PHASE_AVOID;
+      last_request = ros::Time::now();
+      break;
+    }
+
+    mavros_setpoint_pos_pub.publish(mission.setpoint());
+    mission.publishPhase(mission_num);
+    ros::spinOnce();
+    rate.sleep();
+  }
+
+  // 主任务循环：switch 推进 mission_num
+  while (ros::ok()) {
+    const ros::Time now = ros::Time::now();
+
+    switch (mission_num) {
+      // 避障：x 1 -> 7
+      case PHASE_AVOID:
+        if (mission.avoidStep(now)) {
+          mission_num = PHASE_GATE;
+          last_request = now;
+        }
+        break;
+
+      // 穿门或穿环：x 8 -> 12
+      case PHASE_GATE:
+        if (mission.gateStep(now)) {
+          mission_num = PHASE_VISION;
+          last_request = now;
+        }
+        break;
+
+      // 视觉识别：二维码 + 图片，x 13 -> 17
+      case PHASE_VISION:
+        if (mission.visionStep(now)) {
+          mission_num = PHASE_LAND;
+          last_request = now;
+        }
+        break;
+
+      // 降落
+      case PHASE_LAND:
+        if (mission.landStep(now)) {
+          mission_num = PHASE_DONE;
+          last_request = now;
+        }
+        break;
+
+      // 结束
+      case PHASE_DONE:
+      default:
+        mission.doneStep(now);
+        break;
+    }
+
+    mavros_setpoint_pos_pub.publish(mission.setpoint());
+    mission.publishPhase(mission_num);
+    mission.logStatus(mission_num, now);
+    ros::spinOnce();
+    rate.sleep();
+  }
   return 0;
 }

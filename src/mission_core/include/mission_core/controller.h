@@ -139,7 +139,12 @@ class PathFollower {
 
     Pt cur{path_[seg].x + tbest * (path_[seg + 1].x - path_[seg].x),
            path_[seg].y + tbest * (path_[seg + 1].y - path_[seg].y)};
-    Pt last_visible = cur;
+    // 退路至少给"下一个航点"，不能给投影点本身：
+    // 飞机在拐角处稍微偏离路径时，到下一个航点的视线会被膨胀格挡住，
+    // 若退回 cur（≈飞机当前位置），引力为 0，飞机会永久悬停。
+    // 航点本身在 A* 路径上、是安全的，朝它走让视线逐渐打开；
+    // 距离过近时由斥力和限速兜底。
+    Pt last_visible = (seg + 1 < path_.size()) ? path_[seg + 1] : cur;
 
     double acc = 0.0;
     for (size_t i = seg + 1; i < path_.size(); ++i) {
