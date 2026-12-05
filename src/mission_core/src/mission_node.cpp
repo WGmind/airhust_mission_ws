@@ -407,12 +407,22 @@ class Mission {
             break;
           }
         }
-        if (gotoTask(target_x_, target_y_, altitude_, 0.7, 0.2, now, 0.5)) {
-          land_x_ = target_x_;
-          land_y_ = target_y_;
-          ROS_INFO("到达目标图片上方 task(%.2f, %.2f)，准备降落", land_x_, land_y_);
-          return true;
+        // 先到目标附近，再用低速+紧容差收敛，确保落在垫子中心附近
+        if (!gotoTask(target_x_, target_y_, altitude_, 0.5, 0.15, now, 0.5)) {
+          break;
         }
+        if (!gotoTask(target_x_, target_y_, altitude_, 0.20, 0.08, now, 1.2)) {
+          const double ex = target_x_ - curTaskX();
+          const double ey = target_y_ - curTaskY();
+          ROS_INFO_THROTTLE(1.0, "降落前微调：err=(%.2f, %.2f) m", ex, ey);
+          break;
+        }
+        land_x_ = target_x_;
+        land_y_ = target_y_;
+        ROS_INFO("到达目标图片上方 task(%.2f, %.2f)（误差 %.2f m），准备降落",
+                 land_x_, land_y_,
+                 std::hypot(target_x_ - curTaskX(), target_y_ - curTaskY()));
+        return true;
         break;
       }
     }

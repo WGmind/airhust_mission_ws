@@ -161,9 +161,9 @@ class VisionNode(object):
             return
         # 只有目标落在画面中心附近，位置才等于飞机当前位置；
         # 否则（在视野边缘）报出的位置会是错的，会引导飞机落到别人的图上。
-        rospy.loginfo_throttle(2.0, "YOLO: %s conf=%.2f d=%.2f（d>0.40 不报）",
+        rospy.loginfo_throttle(2.0, "YOLO: %s conf=%.2f d=%.2f（d>0.15 不报）",
                                name, conf, best_d)
-        if best_d > 0.40:
+        if best_d > 0.15:   # 收紧：目标必须基本在画面正中，位置才可信
             return
 
         label = "image_" + name
