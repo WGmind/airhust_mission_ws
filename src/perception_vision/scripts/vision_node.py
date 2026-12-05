@@ -55,7 +55,7 @@ class VisionNode(object):
         self.qr_pub = rospy.Publisher("/qr_result", QrResult, queue_size=10)
         self.tgt_pub = rospy.Publisher("/target_image", TargetPose, queue_size=10)
         rospy.Subscriber("/usb_cam/image_raw", Image, self.image_cb, queue_size=1)
-        rospy.Subscriber("/mavros/local_position/odom", Odometry, self.odom_cb)
+        rospy.Subscriber("/mavros/local_position/odom", Odometry, self.odom_cb, queue_size=1)
 
         self.qr_detector = cv2.QRCodeDetector()
         rospy.Timer(rospy.Duration(1.0 / 5.0), self.process)     # 5 Hz
