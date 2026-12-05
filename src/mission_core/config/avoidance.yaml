@@ -18,6 +18,7 @@ avoidance:
     p_R: 1.0
     p_r: 2.0
     k_att: 1.5           # 朝前瞻点的比例增益
+    k_tangent: 0.45      # 切向力系数
 
   speed:                 # 按净距限速
     v_max: 0.8           # 空旷段上限 [m/s]
