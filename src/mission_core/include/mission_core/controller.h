@@ -19,6 +19,7 @@ struct ControllerParams {
   double p_R = 1.0;
   double p_r = 2.0;
   double k_att = 1.5;       // 朝前瞻点的比例增益
+  double k_tangent = 0.45;   // 切向力
   double v_max = 0.80;      // 空旷段限速 [m/s]
   double v_min = 0.30;      // 基础速度 / 脱困速度
   double k_clear = 1.2;     // v_cap = v_min + k_clear * 最近障碍距离
@@ -76,16 +77,31 @@ class PathFollower {
       if (dmin < P.R_out && nidx >= 0) {
         const double nx = g.cx(nidx % g.w);
         const double ny = g.cy(nidx / g.w);
+        
+        // 障碍 -> 飞机 的单位向量
         double ex = pos.x - nx, ey = pos.y - ny;
         double en = std::hypot(ex, ey);
         if (en < 1e-6) { ex = 1.0; ey = 0.0; en = 1.0; }
         ex /= en;
         ey /= en;
+        
+        // 径向斥力
         const double F = (dmin > P.R_in)
                              ? P.p_R * (P.R_out - dmin)
                              : P.p_R * (P.R_out - P.R_in) + P.p_r * (P.R_in - dmin);
         rx = F * ex;
         ry = F * ey;
+        
+        // 切向力
+        const double tx0 = -ey;
+        const double ty0 =  ex;
+        const double pdx = target.x - pos.x;
+        const double pdy = target.y - pos.y;
+        const double sign = (tx0 * pdx + ty0 * pdy >= 0.0) ? 1.0 : -1.0;
+        const double ft = P.k_tangent * F * sign;
+
+        rx += ft * tx0;
+        ry += ft * ty0;
       }
 
       vx0 = ax + rx;
