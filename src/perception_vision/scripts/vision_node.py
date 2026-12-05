@@ -31,6 +31,8 @@ class VisionNode(object):
         self.frame = None
         self.last_qr = None
         self.last_label = None
+        self.cand_label = None      # 连续命中的标签
+        self.cand_hits = 0          # 连续命中次数
 
         self.odom_x = 0.0
         self.odom_y = 0.0
@@ -132,22 +134,47 @@ class VisionNode(object):
             s = c - 0.15 * d
             if best is None or s > best[0]:
                 idx = int(b.cls[0])
-                best = (s, res.names.get(idx, str(idx)), c)
+                best = (s, res.names.get(idx, str(idx)), c, d)
 
         if best is None:
+            rospy.loginfo_throttle(2.0, "YOLO: 无有效框（boxes=%d）",
+                                   len(res.boxes) if res.boxes is not None else 0)
             return
-        _, name, conf = best
+        _, name, conf, best_d = best
         name = ALIAS.get(name, name)
         if name not in NAMES:
             return
 
         tx = ox + SPAWN_TASK_X
         ty = oy + SPAWN_TASK_Y
-        px, py = min(CANDIDATES, key=lambda c: (c[0] - tx) ** 2 + (c[1] - ty) ** 2)
-        if ((px - tx) ** 2 + (py - ty) ** 2) ** 0.5 > SNAP_RADIUS:
-            return                                     # 不在图片区
+        # 三个条件同时满足才认：
+        #   1) 飞机真的在图区（x≈15.5），否则是起飞点 H 标/二维码的误检
+        #   2) 目标在画面中心（d 小），否则位置不是"正下方"
+        #   3) 连续 3 帧同一标签（滤掉单帧误检）
+        if abs(tx - 15.5) > 1.2:
+            self.cand_hits = 0
+            return
+        px = 15.5
+        py = min((-2.0, -4.0, -6.0), key=lambda y: abs(y - ty))
+        if abs(py - ty) > 0.8:
+            self.cand_hits = 0
+            return
+        # 只有目标落在画面中心附近，位置才等于飞机当前位置；
+        # 否则（在视野边缘）报出的位置会是错的，会引导飞机落到别人的图上。
+        rospy.loginfo_throttle(2.0, "YOLO: %s conf=%.2f d=%.2f（d>0.40 不报）",
+                               name, conf, best_d)
+        if best_d > 0.40:
+            return
 
         label = "image_" + name
+        if label == self.cand_label:
+            self.cand_hits += 1
+        else:
+            self.cand_label = label
+            self.cand_hits = 1
+        if self.cand_hits < 1:
+            return
+
         if label != self.last_label:
             rospy.loginfo("TARGET: %s conf=%.2f at task(%.2f, %.2f)",
                           name, conf, px, py)

@@ -129,11 +129,14 @@ class Mission {
     // 避障结束后飞机就在 y≈-4，离环更近）
     pnh_.param<std::string>("gate/mode", gate_mode_, "ring");
     pnh_.param("gate/timeout", gate_timeout_, 5.0);
-    pnh_.param("gate/v_max", gate_vmax_, 0.5);
+    pnh_.param("gate/v_max", gate_vmax_, 0.35);
 
     // 视觉：队友代码未到之前，仿真里可以用真值把全流程跑通
     pnh_.param("vision/use_sim_truth", use_sim_truth_, false);
     pnh_.param("vision/qr_x", qr_x_, 13.5);
+    pnh_.param("gate/both", do_both_, true);
+    pnh_.param("vision/search_x", search_x_, 15.5);   // 图区搜索点（任务书坐标）
+    pnh_.param("vision/search_y", search_y_, -4.0);
     pnh_.param("vision/qr_y", qr_y_, -4.0);
     pnh_.param("vision/image_x", image_x_, 15.5);
     pnh_.param("vision/wait", vision_wait_, 3.0);
@@ -281,10 +284,62 @@ class Mission {
       gate_started_ = true;
       gate_enter_time_ = now;
       gate_stage_ = 0;
-      ROS_INFO("进入穿%s阶段", gate_mode_ == "door" ? "门" : "环");
+      gate_phase_ = "door";
+      ROS_INFO("进入穿门阶段（门+环双倍分：%s）", do_both_ ? "开" : "关");
     }
-    if (gate_mode_ == "door") return doorStep(now);
-    return ringStep(now);
+
+    if (gate_phase_ == "door") {
+      if (doorStep(now)) {
+        if (!do_both_) return true;
+        ROS_INFO("穿门完成，经跳关通道回去穿环");
+        gate_phase_ = "bypass";
+        bypass_stage_ = 0;
+        bypass_start_ = now;
+      }
+      return false;
+    }
+
+    if (gate_phase_ == "bypass") {
+      if (bypassStep(now)) {
+        gate_phase_ = "ring";
+        ring_stage_ = 0;
+        ROS_INFO("回到穿环区，开始找环");
+      } else if ((now - bypass_start_).toSec() > 90.0) {
+        ROS_WARN("绕行超时，跳过穿环直接去视觉区");
+        return true;
+      }
+      return false;
+    }
+
+    // ring
+    if (ringStep(now)) return true;
+    return false;
+  }
+
+  // 从门后（x>12）沿 y=-7 的跳关通道退回 x<8，再北上到环的 y
+  bool bypassStep(const ros::Time& now) {
+    const double ry = (ring_valid_ && (now - ring_stamp_).toSec() < 30.0) ? ring_det_y_ : -4.6;
+    switch (bypass_stage_) {
+      case 0:
+        if (gotoTask(12.6, -7.0, altitude_, 0.45, 0.35, now, 0.3)) {
+          bypass_stage_ = 1;
+          ROS_INFO("进入跳关通道 task(12.6, -7.0)");
+        }
+        break;
+      case 1:
+        if (gotoTask(7.5, -7.0, altitude_, 0.45, 0.35, now, 0.3)) {
+          bypass_stage_ = 2;
+          ROS_INFO("沿通道退到 task(7.4, -7.0)");
+        }
+        break;
+      case 2:
+        if (gotoTask(7.5, ry, altitude_, 0.45, 0.35, now, 0.3)) {
+          ROS_INFO("北上到环的 y=%.2f", ry);
+          return true;
+        }
+        break;
+    }
+    return false;
   }
 
   // ---------- 视觉：二维码 -> 目标图片 ----------
@@ -331,7 +386,17 @@ class Mission {
       // 3) 飞到目标图片上方
       case 2: {
         if (!target_resolved_) {
-          publishHoldTask(qr_x_, qr_y_, altitude_);
+          // 图在三张里随机分布：沿 y=-2/-4/-6 逐个"到点 + 悬停 3 s"，
+          // 悬停是为了让视觉拿到清晰、居中的画面；稳定后仍没结果就换下一个点。
+          search_y_ = -2.0 - 2.0 * scan_idx_;
+          if (gotoTask(search_x_, search_y_, altitude_, 0.6, 0.15, now, 3.0)) {
+            ROS_INFO("图区 task(%.1f, %.1f) 看过了，换下一个点", search_x_, search_y_);
+            scan_idx_ = (scan_idx_ + 1) % 3;
+            vision_stage_time_ = now;
+          } else {
+            ROS_INFO_THROTTLE(2.0, "飞向/悬停于图区 task(%.1f, %.1f)",
+                              search_x_, search_y_);
+          }
           // /target_image 可能晚到；没有就按参数用仿真真值兜底
           if ((now - last_target_try_).toSec() > 0.5) {
             last_target_try_ = now;
@@ -731,13 +796,31 @@ class Mission {
       case 2:
         if (gotoTask(gate_x_ - 0.8, gate_y_, altitude_, gate_vmax_, 0.25, now, 0.3)) {
           door_stage_ = 3;
+          door_progress_time_ = now;
+          door_last_tx_ = tx;
           settle_since_ = ros::Time(0);
           ROS_INFO("门前对位完成，开始穿门");
         }
         break;
 
-      // 3) 穿门
-      case 3:
+      // 3) 穿门（带受阻检测：2 s 没前进就退回重新对位，连续 3 次放弃这道门）
+      case 3: {
+        if ((now - door_progress_time_).toSec() > 2.0) {
+          door_progress_time_ = now;
+          const double advanced = tx - door_last_tx_;
+          door_last_tx_ = tx;
+          if (advanced < 0.10) {
+            ++door_retry_;
+            if (door_retry_ >= 3) {
+              ROS_WARN("穿门连续受阻，跳过这道门（改走跳关通道）");
+              return true;
+            }
+            ROS_WARN("穿门受阻（2 s 仅前进 %.2f m），第 %d 次重试", advanced, door_retry_);
+            door_stage_ = 1;
+            settle_since_ = ros::Time(0);
+            break;
+          }
+        }
         if (gotoTask(gate_x_ + 0.8, gate_y_, altitude_, gate_vmax_ * 0.9, 0.25,
                      now, 0.2) ||
             tx > gate_x_ + 0.5) {
@@ -749,6 +832,7 @@ class Mission {
           settle_since_ = ros::Time(0);
         }
         break;
+      }
     }
     return false;
   }
@@ -890,10 +974,14 @@ class Mission {
   // 穿门 / 穿环
   std::string gate_mode_ = "ring";
   bool gate_started_ = false;
+  std::string gate_phase_ = "door";
+  int bypass_stage_ = 0;
+  ros::Time bypass_start_;
+  bool do_both_ = true;
   int gate_stage_ = 0;          // 0 等待 / 1 对位 / 2 穿越 / 3 完成
   ros::Time gate_enter_time_;
   double gate_timeout_ = 5.0;
-  double gate_vmax_ = 0.5;
+  double gate_vmax_ = 0.35;
   bool gate_valid_ = false;
   double gate_det_x_ = 0.0, gate_det_y_ = 0.0;
   ros::Time gate_stamp_;
@@ -906,11 +994,17 @@ class Mission {
   ros::Time ring_stamp_;
   int ring_stage_ = 0;          // 0 等待 / 1 对位 / 2 穿越
   double ring_x_ = 0.0, ring_y_ = 0.0;
+  int door_retry_ = 0;              // 穿门重试次数
+  ros::Time door_progress_time_;    // 上次检查进度的时刻
+  double door_last_tx_ = 0.0;       // 上次检查时的 task x
   int door_stage_ = 0;          // 0 等待 / 1 过渡区 / 2 对位 / 3 穿越
 
   // 视觉
   bool use_sim_truth_ = false;
   double qr_x_ = 13.5, qr_y_ = -4.0;
+  int scan_idx_ = 0;          // 图区扫描序号（y=-2/-4/-6）
+  double search_x_ = 15.5;   // 图区搜索点（任务书坐标）
+  double search_y_ = -4.0;
   double image_x_ = 15.5;
   double vision_wait_ = 3.0;
   bool vision_started_ = false;
