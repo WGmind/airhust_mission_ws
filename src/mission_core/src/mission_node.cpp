@@ -120,6 +120,7 @@ class Mission {
     nh_.param("avoidance/apf/p_R", ctrl_.p_R, ctrl_.p_R);
     nh_.param("avoidance/apf/p_r", ctrl_.p_r, ctrl_.p_r);
     nh_.param("avoidance/apf/k_att", ctrl_.k_att, ctrl_.k_att);
+    nh_.param("avoidance/apf/k_tangent",ctrl_.k_tangent, ctrl_.k_tangent);
     nh_.param("avoidance/speed/v_max", ctrl_.v_max, ctrl_.v_max);
     nh_.param("avoidance/speed/v_min", ctrl_.v_min, ctrl_.v_min);
     nh_.param("avoidance/speed/k_clear", ctrl_.k_clear, ctrl_.k_clear);
