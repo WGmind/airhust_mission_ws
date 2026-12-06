@@ -9,7 +9,8 @@ avoidance:
   goal_tol: 0.25         # 到达判定 [m]
 
   # 规划层：在感知栅格之上再膨胀一点，给跟踪误差留余量
-  extra_inflation: 0.15  # [m]
+  extra_inflation: 0.12  # [m]
+  grid_inflation: 0.34   # 感知栅格的膨胀量（= 机身半径 0.332），需与 launch 一致
   clear_gain: 0.30       # A* 离障碍越近代价越高，路径走缺口中间
 
   apf:                   # 近距离斥力兜底（只在快撞时介入，不参与常规跟踪）

@@ -33,7 +33,7 @@
       </sensor>
       <sensor name="laser_livox" type="ray">
         <pose>0 0 0 0 0 0</pose>
-        <visualize>True</visualize>
+        <visualize>false</visualize>
         <always_on>true</always_on>
         <update_rate>10</update_rate>
         <!-- This ray plgin is only for visualization. -->
@@ -64,7 +64,7 @@
               <stddev>0.01</stddev>
             </noise>
           </ray>
-          <visualize>True</visualize>
+          <visualize>false</visualize>
           <samples>24000</samples>
           <downsample>1</downsample>
 	        <csv_file_name>/home/airhust/PX4-Autopilot/Tools/simulation/gazebo/sitl_gazebo/models/livox_mid360/mid360.csv</csv_file_name>

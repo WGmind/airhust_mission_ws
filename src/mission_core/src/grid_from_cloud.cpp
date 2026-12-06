@@ -17,7 +17,7 @@ struct Params
   double x_min = 0.0, x_max = 17.0;
   double y_min = -8.0, y_max = 0.0;
   double z_min = 0.3, z_max = 1.6;
-  double inflation = 0.25;
+  double inflation = 0.34;   // 机身半径：盒 0.47x0.47 半对角 0.332 / 桨盘 0.328
   double keep_seconds = 60.0;   // 累积保留时间
   int min_hits = 3;             // 同一格至少被命中几次才算占用（滤噪点）
 };

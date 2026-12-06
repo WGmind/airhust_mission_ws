@@ -35,6 +35,8 @@
 
 #include <algorithm>
 #include <clocale>
+#include <array>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <string>
@@ -327,13 +329,21 @@ class Mission {
         }
         break;
       case 1:
-        if (gotoTask(7.5, -7.0, altitude_, 0.45, 0.35, now, 0.3)) {
+        if (gotoTask(7.5, -7.0, altitude_, 0.35, 0.20, now, 0.3)) {
           bypass_stage_ = 2;
-          ROS_INFO("沿通道退到 task(7.4, -7.0)");
+          ROS_INFO("沿通道退到 task(7.5, -7.0)");
         }
         break;
       case 2:
-        if (gotoTask(7.5, ry, altitude_, 0.45, 0.35, now, 0.3)) {
+        // 缝隙在 y=-6.1、x=7~8 之间（宽 1 m）：先在 x=7.5 把 y 顶过墙，
+        // 再横移到环的 y，避免斜着切过墙角
+        if (gotoTask(7.5, -6.2, altitude_, 0.25, 0.15, now, 0.3)) {
+          bypass_stage_ = 3;
+          ROS_INFO("穿出缝隙 task(7.5, -6.2)");
+        }
+        break;
+      case 3:
+        if (gotoTask(7.5, ry, altitude_, 0.30, 0.20, now, 0.3)) {
           ROS_INFO("北上到环的 y=%.2f", ry);
           return true;
         }
@@ -610,6 +620,9 @@ class Mission {
   double curTaskX() const { return local_pos.pose.pose.position.x + cp_.task_origin_x; }
   double curTaskY() const { return local_pos.pose.pose.position.y + cp_.task_origin_y; }
   double curOdomZ() const { return local_pos.pose.pose.position.z; }
+  // 机体速度（odom 系，与位置同系，纯平移故与 task 系一致）
+  double curOdomVx() const { return local_pos.twist.twist.linear.x; }
+  double curOdomVy() const { return local_pos.twist.twist.linear.y; }
 
   // 位置保持（task -> odom）
   void publishHoldTask(double tx, double ty, double z) {
@@ -634,7 +647,7 @@ class Mission {
 
   // 位置 P 控制 -> 限速速度指令；到点并稳定 settle 秒后返回 true
   bool gotoTask(double tx, double ty, double z, double vmax, double tol,
-                const ros::Time& now, double settle) {
+                const ros::Time& now, double settle, double lat_vmax = 0.0) {
     // 目标变了就重置"到点稳定"计时
     if (std::fabs(tx - nav_tx_) > 0.05 || std::fabs(ty - nav_ty_) > 0.05 ||
         std::fabs(z - nav_tz_) > 0.05) {
@@ -649,12 +662,26 @@ class Mission {
     const double dist = std::hypot(ex, ey);
 
     // P 增益 1.5，速度限幅
+    // 默认按合矢量归一化；lat_vmax > 0 时 x/y 各自限幅。
+    // 合矢量归一化会把 y 修正按 |ex| 的比例压小：穿环时 x 误差好几米，
+    // 横向就被压到 0.01 m/s，等于不纠偏，而环洞两侧只剩 0.17 m 余量。
     double vx = 1.5 * ex;
     double vy = 1.5 * ey;
-    const double vn = std::hypot(vx, vy);
-    if (vn > vmax && vn > 1e-9) {
-      vx *= vmax / vn;
-      vy *= vmax / vn;
+    if (lat_vmax > 0.0) {
+      // 横向单独用更高增益：前飞时存在约 0.09 m/s 的常值侧向漂移，
+      // k=1.5 会留下 6 cm 稳态误差，而环洞两侧余量只有 17 cm。
+      // 位置 P + 速度阻尼：仿真里存在约 0.1 m/s 的常值横向漂移，
+      // 纯 P 会留 3~5 cm 稳态误差，且起步/到点时在 ±0.3 m/s 上来回振荡，
+      // 2 s 只推进 5~8 cm。加 -kd*v_meas 后既压住振荡又抵掉漂移。
+      static const double kd = 0.7;
+      vx = std::max(-vmax, std::min(vmax, vx - kd * curOdomVx()));
+      vy = std::max(-lat_vmax, std::min(lat_vmax, 3.0 * ey - kd * curOdomVy()));
+    } else {
+      const double vn = std::hypot(vx, vy);
+      if (vn > vmax && vn > 1e-9) {
+        vx *= vmax / vn;
+        vy *= vmax / vn;
+      }
     }
 
     // 加速度限幅，避免阶段切换时指令突变
@@ -689,17 +716,37 @@ class Mission {
     const double tx = curTaskX();
     const double ty = curTaskY();
 
-    // 0) 等环检测：新鲜、在飞机前方、在穿环区内
+    // 0) 等环检测：连续 5 帧一致才锁定（单帧会被墙/柱子带偏 1 m）
     if (ring_stage_ == 0) {
       if (ring_valid_ && (now - ring_stamp_).toSec() < 0.5) {
         const double dx = ring_det_x_ - tx;
         if (dx > 0.3 && dx < 6.0 &&
             ring_det_y_ < -3.0 && ring_det_y_ > -6.0) {
-          ring_x_ = ring_det_x_;
-          ring_y_ = ring_det_y_;
-          ring_stage_ = 1;
-          settle_since_ = ros::Time(0);
-          ROS_INFO("锁定方环：task(%.2f, %.2f)", ring_x_, ring_y_);
+          if (ring_samples_ == 0) {
+            ring_ymin_ = ring_ymax_ = ring_det_y_;
+            ring_sum_ = 0.0;
+          }
+          ring_ymin_ = std::min(ring_ymin_, static_cast<double>(ring_det_y_));
+          ring_ymax_ = std::max(ring_ymax_, static_cast<double>(ring_det_y_));
+          ring_sum_ += ring_det_y_;
+          ++ring_samples_;
+          ring_last_ = now;
+
+          ring_hist_[ring_samples_ - 1] = ring_det_y_;
+          if (ring_samples_ >= 9 && (ring_ymax_ - ring_ymin_) < 0.25) {
+            std::array<double, 64> tmp = ring_hist_;
+            std::sort(tmp.begin(), tmp.begin() + ring_samples_);
+            ring_x_ = ring_det_x_;
+            ring_y_ = tmp[ring_samples_ / 2];         // 中位数，抗偏样本
+            ring_y_locked_ = ring_y_;
+            ring_stage_ = 1;
+            ring_samples_ = 0;
+            settle_since_ = ros::Time(0);
+            ROS_INFO("锁定方环：y=%.2f（%d 帧，极差 %.2f）",
+                     ring_y_, 5, ring_ymax_ - ring_ymin_);
+          } else if ((now - ring_last_).toSec() > 1.5 || ring_samples_ > 40) {
+            ring_samples_ = 0;                        // 数据发散，重来
+          }
         }
       }
       if (ring_stage_ == 0) {
@@ -712,6 +759,7 @@ class Mission {
           if (use_sim_truth_ && findModelPose("ring", rx, ry)) {
             ring_x_ = rx;
             ring_y_ = ry;
+            ring_y_locked_ = ry;
             ring_stage_ = 1;
             settle_since_ = ros::Time(0);
             ROS_WARN("环检测未就绪，仿真期用 Gazebo ring 真值：task(%.2f, %.2f)",
@@ -724,22 +772,53 @@ class Mission {
       }
     }
 
-    // 1) 对位：环心前 0.9 m，先把 y 对正
+    // 1) 对位：退到穿环区西侧，只把 y 对正（环心的 x 检测不可信）
     if (ring_stage_ == 1) {
-      if (gotoTask(ring_x_ - 0.9, ring_y_, altitude_, gate_vmax_, 0.25, now, 0.3)) {
+      // 对位容差必须小于环洞余量：环内径 1.0 m、机身（含桨）宽 0.656 m，
+      // 两侧只剩 0.17 m。原来 0.25 m 就判"对位完成"，等于带着偏差开穿。
+      if (gotoTask(8.3, ring_y_, altitude_, gate_vmax_, 0.10, now, 0.5, 0.30)) {
         ring_stage_ = 2;
+        ring_progress_time_ = now;
+        ring_last_x_ = tx;
         settle_since_ = ros::Time(0);
-        ROS_INFO("环前对位完成，开始穿环");
+        ROS_INFO("环前对位完成（y=%.2f），开始穿环", ring_y_);
       }
       return false;
     }
 
-    // 2) 穿环：直线穿过环心，到环后 0.9 m
+    // 2) 穿环：保持 y=环心，从 x=8.3 直穿到 12.3
+    //    环心 x 的检测误差可达 1.5 m，若按 ring_x±0.9 走会停在环前蹭侧柱；
+    //    但 y 的检测是准的，洞口中心对得上就能穿过去。
     if (ring_stage_ == 2) {
+      // 前 1.5 s 是加速段，别拿来判超时；窗口 3 s、门限 0.15 m，
+      // 对应 0.16 m/s 指令的 31%，比原来 2 s/0.12 m（37%）宽松，
+      // 但足够抓出真被卡住（仿真里卡死时 3 s 只走 0.05 m）。
+      if ((now - ring_progress_time_).toSec() > 3.0) {
+        ring_progress_time_ = now;
+        const double adv = tx - ring_last_x_;
+        ring_last_x_ = tx;
+        if (adv < 0.15) {
+          ++ring_try_;
+          if (ring_try_ >= 5) {
+            ROS_WARN("穿环连续受阻 %d 次，跳过方环", ring_try_);
+            return true;
+          }
+          // 偏移必须小于环洞单侧余量 0.17 m，原来 ±0.20 等于直接撞柱
+          static const double offs[4] = {-0.06, 0.06, -0.12, 0.12};
+          ring_y_ = ring_y_locked_ + offs[(ring_try_ - 1) % 4];
+          ROS_WARN("穿环受阻（2 s 前进 %.2f m），改试 y=%.2f（第 %d 次）",
+                   adv, ring_y_, ring_try_);
+          ring_stage_ = 1;                 // 退回对位，换 y 再穿
+          settle_since_ = ros::Time(0);
+          return false;
+        }
+      }
+      // 一路用 0.30 m/s 的横向控制权把 y 压回环心（x 降速到 0.18）
       const bool arrived =
-          gotoTask(ring_x_ + 0.9, ring_y_, altitude_, gate_vmax_ * 0.9, 0.25, now, 0.2);
-      if (arrived || tx > ring_x_ + 0.5) {
-        ROS_INFO("穿过方环：task x=%.2f", tx);
+          gotoTask(12.3, ring_y_, altitude_, 0.16, 0.20, now, 0.2, 0.30);
+      if (arrived || tx > 11.9) {
+        ROS_INFO("穿过方环：task x=%.2f（y=%.2f，尝试 %d 次）", tx, ring_y_,
+                 ring_try_ + 1);
         return true;
       }
       return false;
@@ -779,10 +858,10 @@ class Mission {
           const bool have_last =
               gate_last_valid_ && (now - gate_last_stamp_).toSec() < 10.0;
           if (have_fresh && gate_det_y_ > -3.2 && gate_det_y_ < 0.2) {
-            gotoTask(7.6, gate_det_y_, altitude_, 0.5, 0.2, now, 0.2);
+            gotoTask(7.2, gate_det_y_, altitude_, 0.5, 0.2, now, 0.2);
           } else if (have_last && gate_last_y_ > -3.2 && gate_last_y_ < 0.2) {
             // 当前帧看不到门洞，但门心是静态的，用最近一次有效值先把 y 对正
-            gotoTask(7.6, gate_last_y_, altitude_, 0.5, 0.2, now, 0.2);
+            gotoTask(7.2, gate_last_y_, altitude_, 0.5, 0.2, now, 0.2);
           } else {
             publishHoldTask(tx, ty, altitude_);
           }
@@ -796,7 +875,8 @@ class Mission {
 
       // 1) 过渡区里先把 y 对到门洞
       case 1:
-        if (gotoTask(7.6, gate_y_, altitude_, 0.6, 0.25, now, 0.3)) {
+        // 过渡区退到 x=7.2：门区墙从 x=8 起，原 7.6 只剩 7 cm 横距
+        if (gotoTask(7.2, gate_y_, altitude_, 0.6, 0.12, now, 0.3)) {
           door_stage_ = 2;
           settle_since_ = ros::Time(0);
         }
@@ -804,7 +884,8 @@ class Mission {
 
       // 2) 门前 0.8 m 对位
       case 2:
-        if (gotoTask(gate_x_ - 0.8, gate_y_, altitude_, gate_vmax_, 0.25, now, 0.3)) {
+        // 门洞也只有 1.0 m 宽：对位容差收到 0.10，并给横向独立控制权
+        if (gotoTask(gate_x_ - 0.8, gate_y_, altitude_, gate_vmax_, 0.10, now, 0.5, 0.30)) {
           door_stage_ = 3;
           door_progress_time_ = now;
           door_last_tx_ = tx;
@@ -831,8 +912,8 @@ class Mission {
             break;
           }
         }
-        if (gotoTask(gate_x_ + 0.8, gate_y_, altitude_, gate_vmax_ * 0.9, 0.25,
-                     now, 0.2) ||
+        if (gotoTask(gate_x_ + 0.8, gate_y_, altitude_, 0.16, 0.20,
+                     now, 0.2, 0.30) ||
             tx > gate_x_ + 0.5) {
           ROS_INFO("穿过门 x=%.2f：task x=%.2f", gate_x_, tx);
           if (tx > 12.2) return true;
@@ -907,7 +988,9 @@ class Mission {
   void planPath(double tx, double ty) {
     const mission::Pt start{tx, ty};
     // 三级兜底：正常安全距离 -> 一半 -> 只信感知栅格本身
-    const double floor_clear = std::min(0.05, extra_inflation_);
+    // 兜底层级必须保底：grid_inflation(0.34) + clear 仍要 > 机身半径 0.33，
+    // 否则降级后的路径会贴着柱面走，实飞必然蹭。
+    const double floor_clear = 0.03;
     const double tries[3] = {extra_inflation_, extra_inflation_ * 0.5, floor_clear};
     for (int k = 0; k < 3; ++k) {
       const double clear = tries[k];
@@ -1002,8 +1085,16 @@ class Mission {
   bool ring_valid_ = false;
   double ring_det_x_ = 0.0, ring_det_y_ = 0.0;
   ros::Time ring_stamp_;
+  int ring_try_ = 0;                 // 穿环受阻重试次数
+  ros::Time ring_progress_time_;     // 上次检查穿环进度的时刻
+  double ring_last_x_ = 0.0;         // 上次检查时的 task x
+  int ring_samples_ = 0;
+  std::array<double, 64> ring_hist_{};
+  double ring_sum_ = 0.0, ring_ymin_ = 0.0, ring_ymax_ = 0.0;
+  ros::Time ring_last_;
   int ring_stage_ = 0;          // 0 等待 / 1 对位 / 2 穿越
   double ring_x_ = 0.0, ring_y_ = 0.0;
+  double ring_y_locked_ = 0.0;   // 锁定时记录的环心 y，重试偏移以它为基准
   int door_retry_ = 0;              // 穿门重试次数
   ros::Time door_progress_time_;    // 上次检查进度的时刻
   double door_last_tx_ = 0.0;       // 上次检查时的 task x
@@ -1050,7 +1141,7 @@ class Mission {
   double last_vx_ = 0.0, last_vy_ = 0.0;
   double min_boundary_ = 1e9;
   double min_surface_ = 1e9;
-  double grid_inflation_ = 0.25;
+  double grid_inflation_ = 0.34;
   double half_cell_ = 0.05;
   ros::Time last_phase_pub_, last_log_, last_plan_, stuck_since_;
 };
