@@ -765,7 +765,7 @@ class Mission {
             ring_samples_ = 0;
             settle_since_ = ros::Time(0);
             ROS_INFO("锁定方环：y=%.2f（%d 帧，极差 %.2f）",
-                     ring_y_, ring_samples_, ring_ymax_ - ring_ymin_);
+                     ring_y_, 5, ring_ymax_ - ring_ymin_);
           } else if ((now - ring_last_).toSec() > 1.5 || ring_samples_ > 40) {
             ring_samples_ = 0;                        // 数据发散，重来
           }
@@ -800,7 +800,7 @@ class Mission {
       }
     }
 
-    // 1) 对位：退到穿环区西侧 x=8.3，只把 y 对正（环心 x 的检测不可信）
+    // 1) 对位：退到穿环区西侧，只把 y 对正（环心的 x 检测不可信）
     if (ring_stage_ == 1) {
       // 对位容差必须小于环洞余量：环内径 1.0 m、机身（含桨）宽 0.656 m，
       // 两侧只剩 0.17 m。原来 0.25 m 就判"对位完成"，等于带着偏差开穿。
