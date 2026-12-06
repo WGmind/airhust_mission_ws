@@ -112,7 +112,7 @@ class Mission {
     nh_.param("avoidance/lookahead", ctrl_.lookahead, ctrl_.lookahead);
     nh_.param("avoidance/goal_tol", ctrl_.goal_tol, ctrl_.goal_tol);
     nh_.param("avoidance/extra_inflation", extra_inflation_, 0.15);
-    nh_.param("avoidance/grid_inflation", grid_inflation_, 0.25);
+    nh_.param("grid/inflation", grid_inflation_, 0.34);   // 与 config/grid.yaml 同一来源
     nh_.param("avoidance/grid_res", half_cell_, 0.1);
     grid_inflation_ = std::max(0.0, grid_inflation_);
     half_cell_ *= 0.5;
@@ -130,8 +130,13 @@ class Mission {
     // 穿门 / 穿环：默认走环（门区在 y 0~-3，环区在 y -3~-6，
     // 避障结束后飞机就在 y≈-4，离环更近）
     pnh_.param<std::string>("gate/mode", gate_mode_, "ring");
-    pnh_.param("gate/timeout", gate_timeout_, 5.0);
-    pnh_.param("gate/v_max", gate_vmax_, 0.35);
+    nh_.param("gate/timeout", gate_timeout_, 5.0);
+    nh_.param("gate/v_max", gate_vmax_, 0.35);
+    nh_.param("gate/lat_damping", lat_kd_, 0.7);
+    nh_.param("gate/retry_step1", retry_step1_, 0.06);
+    nh_.param("gate/retry_step2", retry_step2_, 0.12);
+    nh_.param("gate/v_cross", v_cross_, 0.16);
+    nh_.param("gate/tol_align", tol_align_, 0.10);
 
     // 视觉：队友代码未到之前，仿真里可以用真值把全流程跑通
     pnh_.param("vision/use_sim_truth", use_sim_truth_, false);
@@ -305,6 +310,7 @@ class Mission {
       if (bypassStep(now)) {
         gate_phase_ = "ring";
         ring_stage_ = 0;
+        ring_wait_start_ = now;
         ROS_INFO("回到穿环区，开始找环");
       } else if ((now - bypass_start_).toSec() > 90.0) {
         ROS_WARN("绕行超时，跳过穿环直接去视觉区");
@@ -648,6 +654,23 @@ class Mission {
   // 位置 P 控制 -> 限速速度指令；到点并稳定 settle 秒后返回 true
   bool gotoTask(double tx, double ty, double z, double vmax, double tol,
                 const ros::Time& now, double settle, double lat_vmax = 0.0) {
+    // 世界系速度估计（位置差分 + 一阶低通）：与速度指令同系，
+    // 不依赖机体系/ yaw，避免 yaw 漂移时阻尼方向反掉。
+    {
+      const double txw = curTaskX(), tyw = curTaskY();
+      if (!last_vt_.isZero()) {
+        const double dtv = (now - last_vt_).toSec();
+        if (dtv > 1e-3) {
+          const double k = 0.35;
+          wvx_ += k * ((txw - last_tx_) / dtv - wvx_);
+          wvy_ += k * ((tyw - last_ty_) / dtv - wvy_);
+        }
+      }
+      last_tx_ = txw;
+      last_ty_ = tyw;
+      last_vt_ = now;
+    }
+
     // 目标变了就重置"到点稳定"计时
     if (std::fabs(tx - nav_tx_) > 0.05 || std::fabs(ty - nav_ty_) > 0.05 ||
         std::fabs(z - nav_tz_) > 0.05) {
@@ -673,9 +696,8 @@ class Mission {
       // 位置 P + 速度阻尼：仿真里存在约 0.1 m/s 的常值横向漂移，
       // 纯 P 会留 3~5 cm 稳态误差，且起步/到点时在 ±0.3 m/s 上来回振荡，
       // 2 s 只推进 5~8 cm。加 -kd*v_meas 后既压住振荡又抵掉漂移。
-      static const double kd = 0.7;
-      vx = std::max(-vmax, std::min(vmax, vx - kd * curOdomVx()));
-      vy = std::max(-lat_vmax, std::min(lat_vmax, 3.0 * ey - kd * curOdomVy()));
+      vx = std::max(-vmax, std::min(vmax, vx - lat_kd_ * wvx_));
+      vy = std::max(-lat_vmax, std::min(lat_vmax, 3.0 * ey - lat_kd_ * wvy_));
     } else {
       const double vn = std::hypot(vx, vy);
       if (vn > vmax && vn > 1e-9) {
@@ -750,6 +772,12 @@ class Mission {
         }
       }
       if (ring_stage_ == 0) {
+        if (ring_wait_start_.isZero()) ring_wait_start_ = now;
+        // 8 s 还看不到环：跳过穿环，保住后面的视觉与降落
+        if ((now - ring_wait_start_).toSec() > 12.0) {
+          ROS_WARN("等待方环超时（12 s），跳过穿环");
+          return true;
+        }
         publishHoldTask(tx, ty, altitude_);
         ROS_WARN_THROTTLE(1.0, "等待 /perception/ring_pose ...");
         if ((now - gate_enter_time_).toSec() > gate_timeout_) {
@@ -776,7 +804,7 @@ class Mission {
     if (ring_stage_ == 1) {
       // 对位容差必须小于环洞余量：环内径 1.0 m、机身（含桨）宽 0.656 m，
       // 两侧只剩 0.17 m。原来 0.25 m 就判"对位完成"，等于带着偏差开穿。
-      if (gotoTask(8.3, ring_y_, altitude_, gate_vmax_, 0.10, now, 0.5, 0.30)) {
+      if (gotoTask(8.3, ring_y_, altitude_, gate_vmax_, tol_align_, now, 0.5, 0.30)) {
         ring_stage_ = 2;
         ring_progress_time_ = now;
         ring_last_x_ = tx;
@@ -804,7 +832,8 @@ class Mission {
             return true;
           }
           // 偏移必须小于环洞单侧余量 0.17 m，原来 ±0.20 等于直接撞柱
-          static const double offs[4] = {-0.06, 0.06, -0.12, 0.12};
+          const double offs[4] = {-retry_step1_, retry_step1_,
+                                  -retry_step2_, retry_step2_};
           ring_y_ = ring_y_locked_ + offs[(ring_try_ - 1) % 4];
           ROS_WARN("穿环受阻（2 s 前进 %.2f m），改试 y=%.2f（第 %d 次）",
                    adv, ring_y_, ring_try_);
@@ -815,7 +844,7 @@ class Mission {
       }
       // 一路用 0.30 m/s 的横向控制权把 y 压回环心（x 降速到 0.18）
       const bool arrived =
-          gotoTask(12.3, ring_y_, altitude_, 0.16, 0.20, now, 0.2, 0.30);
+          gotoTask(12.3, ring_y_, altitude_, v_cross_, 0.20, now, 0.2, 0.30);
       if (arrived || tx > 11.9) {
         ROS_INFO("穿过方环：task x=%.2f（y=%.2f，尝试 %d 次）", tx, ring_y_,
                  ring_try_ + 1);
@@ -885,7 +914,7 @@ class Mission {
       // 2) 门前 0.8 m 对位
       case 2:
         // 门洞也只有 1.0 m 宽：对位容差收到 0.10，并给横向独立控制权
-        if (gotoTask(gate_x_ - 0.8, gate_y_, altitude_, gate_vmax_, 0.10, now, 0.5, 0.30)) {
+        if (gotoTask(gate_x_ - 0.8, gate_y_, altitude_, gate_vmax_, tol_align_, now, 0.5, 0.30)) {
           door_stage_ = 3;
           door_progress_time_ = now;
           door_last_tx_ = tx;
@@ -912,7 +941,7 @@ class Mission {
             break;
           }
         }
-        if (gotoTask(gate_x_ + 0.8, gate_y_, altitude_, 0.16, 0.20,
+        if (gotoTask(gate_x_ + 0.8, gate_y_, altitude_, v_cross_, 0.20,
                      now, 0.2, 0.30) ||
             tx > gate_x_ + 0.5) {
           ROS_INFO("穿过门 x=%.2f：task x=%.2f", gate_x_, tx);
@@ -1075,6 +1104,15 @@ class Mission {
   ros::Time gate_enter_time_;
   double gate_timeout_ = 5.0;
   double gate_vmax_ = 0.35;
+  double lat_kd_ = 0.7;          // 世界系速度阻尼系数
+  double retry_step1_ = 0.06;    // 受阻重试第一次横向偏移 [m]
+  double retry_step2_ = 0.12;    // 第二次
+  double v_cross_ = 0.16;        // 穿越速度 [m/s]
+  double tol_align_ = 0.10;      // 对位容差 [m]
+  double wvx_ = 0.0, wvy_ = 0.0; // 世界系速度估计（差分+低通）
+  double last_tx_ = 0.0, last_ty_ = 0.0;
+  ros::Time last_vt_;
+  ros::Time ring_wait_start_;
   bool gate_valid_ = false;
   double gate_det_x_ = 0.0, gate_det_y_ = 0.0;
   ros::Time gate_stamp_;

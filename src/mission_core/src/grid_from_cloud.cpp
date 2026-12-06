@@ -138,18 +138,18 @@ int main(int argc, char** argv)
   ros::init(argc, argv, "grid_from_cloud");
   ros::NodeHandle nh, pnh("~");
 
-  pnh.param("world_offset_x", P.world_offset_x, P.world_offset_x);
-  pnh.param("resolution", P.res, P.res);
-  pnh.param("x_min", P.x_min, P.x_min);
-  pnh.param("x_max", P.x_max, P.x_max);
-  pnh.param("y_min", P.y_min, P.y_min);
-  pnh.param("y_max", P.y_max, P.y_max);
-  pnh.param("z_min", P.z_min, P.z_min);
-  pnh.param("z_max", P.z_max, P.z_max);
-  pnh.param("inflation", P.inflation, P.inflation);
-  pnh.param("keep_seconds", P.keep_seconds, P.keep_seconds);
-  pnh.param("min_hits", P.min_hits, P.min_hits);
-  P.min_hits = std::max(1, P.min_hits);
+  // 参数统一来自 config/grid.yaml（全局命名空间 grid/*）
+  nh.param("grid/world_offset_x", P.world_offset_x, P.world_offset_x);
+  nh.param("grid/resolution", P.res, P.res);
+  nh.param("grid/x_min", P.x_min, P.x_min);
+  nh.param("grid/x_max", P.x_max, P.x_max);
+  nh.param("grid/y_min", P.y_min, P.y_min);
+  nh.param("grid/y_max", P.y_max, P.y_max);
+  nh.param("grid/z_min", P.z_min, P.z_min);
+  nh.param("grid/z_max", P.z_max, P.z_max);
+  nh.param("grid/inflation", P.inflation, P.inflation);
+  nh.param("grid/keep_seconds", P.keep_seconds, P.keep_seconds);
+  nh.param("grid/min_hits", P.min_hits, P.min_hits);
 
   pub = nh.advertise<nav_msgs::OccupancyGrid>("/obstacle_grid", 1);
   ros::Subscriber sub = nh.subscribe("/cloud_registered", 1, cloudCb);

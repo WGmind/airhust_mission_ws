@@ -9,6 +9,7 @@
 
   <rosparam command="load" file="$(find mission_core)/config/field.yaml"/>
   <rosparam command="load" file="$(find mission_core)/config/avoidance.yaml"/>
+  <rosparam command="load" file="$(find mission_core)/config/grid.yaml"/>
 
   <!-- 课程仿真：PX4 + Gazebo + MAVROS + 随机布置 -->
   <include if="$(arg sim)" file="$(find airhust_complete_mission)/launch/mission.launch">
@@ -28,18 +29,8 @@
     <param name="task_origin_y" value="-4.0"/>
   </node>
 
-  <!-- 栅格：/cloud_registered -> /obstacle_grid（格子已含机体安全半径 0.25） -->
-  <node pkg="mission_core" type="grid_from_cloud" name="grid_from_cloud" output="screen">
-    <param name="world_offset_x" value="-10.0"/>
-    <param name="resolution" value="0.1"/>
-    <param name="x_min" value="0.0"/>
-    <param name="x_max" value="17.0"/>
-    <param name="y_min" value="-8.0"/>
-    <param name="y_max" value="0.0"/>
-    <param name="z_min" value="0.3"/>
-    <param name="z_max" value="1.6"/>
-    <param name="inflation" value="0.34"/>
-  </node>
+  <!-- 栅格：/cloud_registered -> /obstacle_grid（参数见 config/grid.yaml） -->
+  <node pkg="mission_core" type="grid_from_cloud" name="grid_from_cloud" output="screen"/>
 
   <!-- 任务书坐标(task) 相对 world 的静态变换：task 原点在 world (-10, 0) -->
   <node pkg="tf" type="static_transform_publisher" name="world_to_task"
